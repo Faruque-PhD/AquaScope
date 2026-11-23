@@ -1,7 +1,5 @@
 package com.example.root.ffttest2;
 
-import android.graphics.Bitmap;
-
 /**
  * MoE gating network — rule-based, no ML, hard single-expert selection per message.
  *
@@ -75,18 +73,23 @@ public final class MoE {
     /**
      * Run the full gating decision for one outgoing message.
      *
-     * @param userPreference the medium the user selected in the UI. This is the
-     *                       tie-breaker of last resort only; the environment
-     *                       decides, per the design doc.
-     * @param type           message priority class (Layer 2).
+     * @param lastMedium the medium used for the previous message (normally the
+     *                   radio selection). It is not a veto; when the two experts
+     *                   score within {@link RouterConfig#TIE_EPSILON} it selects
+     *                   the <em>other</em> medium so both experts are sampled
+     *                   and the router can learn which one actually works.
+     * @param type       message priority class (Layer 2).
      */
-    public static Decision decide(Constants.CommMedium userPreference, MessageType type) {
+    public static Decision decide(Constants.CommMedium lastMedium, MessageType type) {
         ContextVector ctx = ContextVector.current();
         float turbidity = ctx.turbidityScore;
         float noise = ctx.noiseScore;
         long now = System.currentTimeMillis();
+        final Constants.CommMedium previous =
+                (lastMedium == null) ? Constants.CommMedium.ACOUSTIC : lastMedium;
 
-        // ---- Layer 2: message priority ----------------------------------
+        // ---- Layer 2: message priority (Commented out for now: no SOS / gesture in this use case) -----
+        /*
         // A CRITICAL message bypasses vetoes and scoring entirely and goes out
         // on both channels; reliability matters more than efficiency.
         if (type == MessageType.CRITICAL) {
@@ -94,6 +97,7 @@ public final class MoE {
             return new Decision(userPreference, true, false, -1f, -1f,
                     "emergency broadcast (Layer 2 override)");
         }
+        */
 
         // ---- Layer 3: hard veto checks -----------------------------------
         boolean opticalVetoed = false;
@@ -134,18 +138,30 @@ public final class MoE {
         }
 
         // ---- Layer 4: scoring engine -------------------------------------
+        // An expert with no successful measurement is given a neutral prior
+        // instead of an SNR of zero. Otherwise the first expert to produce an
+        // ACK would be unbeatable and the other could never be probed.
+        float acousticSnr = acousticHistory.size() > 0
+                ? acousticHistory.lastSnr() / 100f
+                : RouterConfig.UNSAMPLED_SNR_PRIOR / 100f;
+        float opticalSnr = opticalHistory.size() > 0
+                ? opticalHistory.lastSnr() / 100f
+                : RouterConfig.UNSAMPLED_SNR_PRIOR / 100f;
+
         float wAcoustic = RouterConfig.ACOUSTIC_NOISE_WEIGHT * (1f - noise)
-                + RouterConfig.ACOUSTIC_SNR_WEIGHT * (acousticHistory.lastSnr() / 100f)
+                + RouterConfig.ACOUSTIC_SNR_WEIGHT * acousticSnr
                 + RouterConfig.ACOUSTIC_NACK_WEIGHT * (1f - acousticHistory.nackRate());
 
         float wOptical = RouterConfig.OPTICAL_TURBIDITY_WEIGHT * (1f - turbidity)
-                + RouterConfig.OPTICAL_SNR_WEIGHT * (opticalHistory.lastSnr() / 100f)
+                + RouterConfig.OPTICAL_SNR_WEIGHT * opticalSnr
                 + RouterConfig.OPTICAL_NACK_WEIGHT * (1f - opticalHistory.nackRate());
 
-        // 7.3 Hard argmax, with the gesture bonus applied to optical first.
+        /*
+        // 7.3 Hard argmax, with the gesture bonus applied to optical first (commented out for future use).
         if (type == MessageType.GESTURE && wOptical > 0.4f && !opticalVetoed) {
             wOptical += RouterConfig.GESTURE_OPTICAL_BONUS;
         }
+        */
 
         // A vetoed expert scores 0.0 regardless of what the formula produced.
         if (opticalVetoed) wOptical = 0f;
@@ -168,10 +184,38 @@ public final class MoE {
         } else if (acousticVetoed) {
             chosen = Constants.CommMedium.OPTICAL;
             reason = "acoustic vetoed; " + vetoReason;
+        } else if (acousticHistory.size() == 0 || opticalHistory.size() == 0) {
+            // Probe an expert with no measured outcome yet. Small score
+            // differences from an uncalibrated sensor must not starve a medium.
+            if (acousticHistory.size() == 0 && opticalHistory.size() == 0) {
+                chosen = previous;
+                reason = "using selected medium for first expert measurement";
+            } else if (opticalHistory.size() == 0 && !opticalVetoed
+                    && (acousticHistory.size() > 0 || previous != Constants.CommMedium.OPTICAL)) {
+                chosen = Constants.CommMedium.OPTICAL;
+                reason = "probing optical expert (no outcome history)";
+            } else if (acousticHistory.size() == 0 && !acousticVetoed) {
+                chosen = Constants.CommMedium.ACOUSTIC;
+                reason = "probing acoustic expert (no outcome history)";
+            } else if (Math.abs(wAcoustic - wOptical) < RouterConfig.TIE_EPSILON) {
+                chosen = previous == Constants.CommMedium.OPTICAL
+                        ? Constants.CommMedium.ACOUSTIC : Constants.CommMedium.OPTICAL;
+                reason = "scores tied; probing the other medium";
+            } else {
+                chosen = wOptical > wAcoustic ? Constants.CommMedium.OPTICAL
+                        : Constants.CommMedium.ACOUSTIC;
+                reason = "only non-vetoed medium has usable score";
+            }
         } else if (Math.abs(wAcoustic - wOptical) < RouterConfig.TIE_EPSILON) {
-            // Ties break in favour of acoustic: the more reliable default.
-            chosen = Constants.CommMedium.ACOUSTIC;
-            reason = "scores tied within " + RouterConfig.TIE_EPSILON + ", acoustic wins the tie";
+            // A tie is the router's only chance to sample the expert it has not
+            // heard from. Probing the other medium on a tie is what makes the
+            // optical expert reachable at all in clear water; once either expert
+            // has a real advantage the argmax below wins outright.
+            chosen = (previous == Constants.CommMedium.OPTICAL)
+                    ? Constants.CommMedium.ACOUSTIC
+                    : Constants.CommMedium.OPTICAL;
+            reason = "scores tied within " + RouterConfig.TIE_EPSILON
+                    + ", probing the other medium (last was " + previous + ")";
         } else if (wOptical > wAcoustic) {
             chosen = Constants.CommMedium.OPTICAL;
             reason = "optical scored higher";
@@ -198,54 +242,52 @@ public final class MoE {
         return decide(userSelection, MessageType.NORMAL).medium;
     }
 
+    // =======================================================================
+    // Layer 1 helpers: turn raw OFDM measurements into a 0-100 quality value.
+    // =======================================================================
+
     /**
-     * Choose the medium the next transmission should use, now that one finished.
+     * Normalise a raw decibel-scale SNR onto the 0-100 scale the router scores.
      *
-     * <p>This is the reduced form of {@link #decide(Constants.CommMedium, MessageType)} used by the
-     * auto-switch: it applies only the Layer 3 hard vetoes against the live
-     * sensor scores and falls back to alternating when neither expert is
-     * disqualified. It exists so the switch reacts to the water rather than
-     * flipping on a timer, without committing to the full weighted scoring for a
-     * system whose sensors are only just being wired up.
+     * <p>The mapping puts {@code threshold} at 50 and twice the threshold at
+     * 100, matching the convention already used for the acoustic ACK. A raw
+     * value is not a percentage: feeding it straight through would score every
+     * healthy link at roughly 10/100 and make the SNR term meaningless.
      *
-     * <p>When both experts are vetoed the fallback matches {@code decide()}'s
-     * degraded mode: acoustic, because it is the more reliable default, and the
-     * log says so rather than pretending the choice was good.
-     *
-     * @param completedOn the medium that has just finished transmitting.
-     * @return the medium to use next.
+     * @param rawSnr    measured SNR in the same units as {@code threshold}
+     * @param threshold detection threshold for that measurement
      */
-    public static Constants.CommMedium autoSwitchTarget(Constants.CommMedium completedOn) {
-        ContextVector ctx = ContextVector.current();
-        boolean opticalVetoed = ctx.turbidityScore > RouterConfig.TURBIDITY_VETO_THRESHOLD;
-        boolean acousticVetoed = ctx.noiseScore > RouterConfig.ACOUSTIC_NOISE_VETO_THRESHOLD;
+    public static int normaliseSnr(double rawSnr, double threshold) {
+        if (threshold <= 0 || Double.isNaN(rawSnr)) return 0;
+        int normalised = (int) Math.round(100.0 * rawSnr / (2.0 * threshold));
+        return Math.min(100, Math.max(0, normalised));
+    }
 
-        Constants.CommMedium chosen;
-        String reason;
-
-        if (opticalVetoed && acousticVetoed) {
-            chosen = Constants.CommMedium.ACOUSTIC;
-            reason = "both experts vetoed, acoustic by default (high uncertainty)";
-        } else if (opticalVetoed) {
-            chosen = Constants.CommMedium.ACOUSTIC;
-            reason = "optical vetoed: turbidity " + fmt(ctx.turbidityScore)
-                    + " > " + fmt(RouterConfig.TURBIDITY_VETO_THRESHOLD);
-        } else if (acousticVetoed) {
-            chosen = Constants.CommMedium.OPTICAL;
-            reason = "acoustic vetoed: noise " + fmt(ctx.noiseScore)
-                    + " > " + fmt(RouterConfig.ACOUSTIC_NOISE_VETO_THRESHOLD);
-        } else {
-            chosen = completedOn == Constants.CommMedium.OPTICAL
-                    ? Constants.CommMedium.ACOUSTIC
-                    : Constants.CommMedium.OPTICAL;
-            reason = "no veto active, alternating from " + completedOn;
+    /**
+     * Combine SNR with usable channel width into one 0-100 acoustic quality.
+     *
+     * <p>OFDM sounding reports both how strong the channel is and how much of
+     * the band survived; a strong but one-bin-wide channel is not as useful as
+     * the same SNR across the whole band. The width term is weighted by
+     * {@link RouterConfig#CHANNEL_WIDTH_WEIGHT}.
+     *
+     * @param rawSnr      best subcarrier SNR from the preamble or ACK
+     * @param threshold   detection threshold in the same units
+     * @param usableBins  subcarriers/bandwidth that cleared the threshold
+     * @param referenceBins full channel width, used to normalise the ratio
+     */
+    public static int channelQuality(double rawSnr, double threshold,
+                                     int usableBins, int referenceBins) {
+        int snrScore = normaliseSnr(rawSnr, threshold);
+        float width = 0f;
+        if (referenceBins > 0) {
+            width = usableBins / (float) referenceBins;
+            if (width < 0f) width = 0f;
+            if (width > 1f) width = 1f;
         }
-
-        Utils.log("MoE auto-switch target: " + completedOn + " -> " + chosen
-                + " | " + reason
-                + " | turbidity=" + fmt(ctx.turbidityScore)
-                + " noise=" + fmt(ctx.noiseScore));
-        return chosen;
+        float composite = (1f - RouterConfig.CHANNEL_WIDTH_WEIGHT) * snrScore
+                + RouterConfig.CHANNEL_WIDTH_WEIGHT * 100f * width;
+        return Math.min(100, Math.max(0, Math.round(composite)));
     }
 
     // =======================================================================

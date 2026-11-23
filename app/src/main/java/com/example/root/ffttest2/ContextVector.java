@@ -28,7 +28,13 @@ public final class ContextVector {
         this.laplacianVariance = laplacianVariance;
     }
 
-    private static volatile ContextVector current = new ContextVector(0f, 0f, 0f, 0f);
+    /**
+     * Start with a neutral noise score rather than 0. The acoustic expert would
+     * otherwise appear perfectly quiet before SensorFusion has published
+     * anything, which biases every early routing decision toward acoustic.
+     */
+    private static volatile ContextVector current =
+            new ContextVector(0f, RouterConfig.UNSAMPLED_NOISE_PRIOR, 0f, 0f);
 
     /**
      * Publish a new snapshot. Logged rather than silent, because every consumer

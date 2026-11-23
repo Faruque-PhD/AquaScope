@@ -38,11 +38,11 @@ android {
         }
     }
 
-    testOptions {
-        unitTests.all {
-            useJUnitPlatform()
-        }
-    }
+    // All unit tests in this module are JUnit 4 (org.junit.Test). The JUnit 5
+    // platform runner was configured without the Jupiter/Vintage engines on the
+    // classpath, so the tests were skipped (and the versionless
+    // org.junit.jupiter:junit-jupiter dependency failed to resolve). The default
+    // JUnit 4 runner is the one that actually executes them.
     namespace 'com.example.root.ffttest2'
 }
 
@@ -67,10 +67,8 @@ dependencies {
 //    implementation 'com.facebook.fbjni:fbjni:0.2.2'
 
     testImplementation 'junit:junit:4.+'
-    testImplementation 'org.junit.jupiter:junit-jupiter'
     androidTestImplementation 'androidx.test.ext:junit:1.1.3'
     androidTestImplementation 'androidx.test.espresso:espresso-core:3.4.0'
-    androidTestImplementation 'org.junit.jupiter:junit-jupiter'
 
     implementation 'org.pytorch:pytorch_android_lite:2.1.0'
     implementation 'org.pytorch:pytorch_android_torchvision_lite:1.10.0'

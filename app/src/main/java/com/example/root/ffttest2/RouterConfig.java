@@ -50,8 +50,36 @@ public final class RouterConfig {
     /** Minimum optical score for the gesture bonus to apply. */
     public static final float GESTURE_BONUS_MIN_SCORE = 0.40f;
 
-    /** Scores closer than this count as tied and break in favour of acoustic. */
+    /** Scores closer than this count as tied and trigger an exploration probe. */
     public static final float TIE_EPSILON = 0.01f;
+
+    /**
+     * SNR (0-100) credited to an expert that has not delivered a successful
+     * measurement yet. Without it an unsampled expert scores as if its SNR were
+     * zero, and the first expert to produce an ACK wins forever - optical would
+     * never be tried, so it could never prove itself. A neutral prior makes an
+     * unsampled expert equal to an adequate link, and ties probe the other
+     * medium.
+     */
+    public static final float UNSAMPLED_SNR_PRIOR = 50f;
+
+    /**
+     * Noise score credited to the acoustic expert when no ambient measurement is
+     * available. The sensor-fusion microphone is deliberately not started by
+     * default because it competes with the acoustic receiver's own AudioRecord,
+     * so without this prior the noise term would read 0 and acoustic would score
+     * as a perfectly quiet channel on every device. A neutral value keeps the
+     * optical expert reachable in clear water while still letting real turbidity
+     * push the decision back to acoustic.
+     */
+    public static final float UNSAMPLED_NOISE_PRIOR = 0.50f;
+
+    /**
+     * Share of the acoustic quality score taken from usable channel width rather
+     * than raw SNR. 0.30 means a link with an excellent SNR but only a sliver of
+     * usable spectrum scores lower than the same SNR spread across the band.
+     */
+    public static final float CHANNEL_WIDTH_WEIGHT = 0.30f;
 
     // ---- Layer 1: sensor fusion calibration --------------------------------
 
@@ -65,20 +93,21 @@ public final class RouterConfig {
      * why the analysis downscale is fixed at {@link TurbidityAnalyzer}'s working
      * size rather than the preview resolution.
      *
-     * The 250f default is a starting point for the 64x64 analysis crop, chosen
-     * from measured values on textured imagery. It must be re-measured for any
-     * device whose camera has a different noise profile; a device that logs
+     * The value must be on the same scale as the analyser: greyscale is
+     * normalised to [0,1], so Laplacian variance is a small number rather than
+     * a byte-scale one. 0.25 is only a starting point for the 64x64 crop; it
+     * must be re-measured for every device/camera pair. A device that logs
      * variance far above the baseline for clear water means the value is too low
      * and optical will look artificially clean.
      */
-    public static final float TURBIDITY_BASELINE_VARIANCE = 250f;
+    public static final float TURBIDITY_BASELINE_VARIANCE = 0.25f;
 
     /**
      * Fraction of the baseline below which the frame is judged unusable outright
      * rather than merely turbid. Guards against a mis-set baseline silently
      * vetoing the optical channel for every frame.
      */
-    public static final float TURBIDITY_FLOOR_VARIANCE = 2f;
+    public static final float TURBIDITY_FLOOR_VARIANCE = 0.005f;
 
     /**
      * Mean centre-crop luminance (0-1) at or below which the frame is treated as

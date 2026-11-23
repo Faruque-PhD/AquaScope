@@ -66,11 +66,16 @@ final class Demodulator {
         // sweep; reset the throttle here instead of holding back a whole burst.
         if (count < lastDemodCount - 2) {
             lastFineSweepTime = -10_000;
+            lastPartialScoreTime = -10_000;
         }
         lastDemodCount = count;
 
-        int start = findBurstStart(samples, count, threshold);
-        if (start < 0) return null;
+        // Use the first rising edge only. Searching 24 starts lets a noisy
+        // payload edge masquerade as a preamble and produced a spurious
+        // preambleP=299 fit with score=99/192 in the 16:11 run. The best
+        // (189/192) decode locked onto the real first edge.
+        int[] starts = findBurstStartCandidates(samples, count, threshold, 1);
+        if (starts.length == 0) return null;
 
         // A transition can only be seen at the next frame, so the burst start is
         // at most one frame early. Search one frame either side of it.
@@ -79,119 +84,250 @@ final class Demodulator {
         Candidate best = new Candidate();
         best.score = -1;
         best.period = symbolMs;
-        best.phase = times[start];
+        best.phase = times[starts[0]];
         lastFittedPeriodMs = 0;
         lastFittedPhaseMs = 0;
         lastFittedScore = -1;
+        lastCandidateStartCount = 0;
+        lastPreambleFitFound = false;
+        lastPreamblePeriodMs = 0;
+        lastPreamblePhaseMs = 0;
+        lastBestEffortBytes = null;
+        lastByteValid = null;
+        lastBestEffortGroups = 0;
+        lastBestEffortScore = -1;
+        lastBestEffortInvalidGroups = 0;
+        lastBestEffortInvalidBytes = 0;
+        int partialBestScore = -1;
+        double partialBestPhase = 0;
+        double partialBestPeriod = symbolMs;
 
-        // Phase is not the only unknown the grid has to resolve. The nominal
-        // symbol period is whatever this device was configured with, and that is
-        // only guaranteed equal to the transmitter's when the two ends picked the
-        // same setting. They normally will, but the whole point of the shared
-        // grid is that they do not have to: the transmitter is only ever allowed
-        // to send at a duration from that grid, so trying every grid entry and
-        // keeping whichever one the 4B5B table scores best recovers the payload
-        // even when the ends disagree. The table is the arbiter either way - a
-        // wrong grid turns valid code words into invalid ones - and a correct
-        // grid scores 100%, so this cannot steal a decode from a matching pair.
-        // The nominal is tried first so the common case exits with one period.
-        for (int candMs : candidateSymbolPeriodsMs(symbolMs)) {
-            double period = candMs;
-            for (long offset = -nominalFrame; offset <= nominalFrame; offset += PHASE_STEP_MS) {
-                double phase = times[start] + offset;
-                consider(samples, times, count, threshold, phase, period,
-                        preambleLen, expectedBits, groups, best);
+        double[] preambleFitLog = null;
+        boolean anyCaptured = false;
+        long now = System.currentTimeMillis();
+        boolean allowHeavy = now - lastFineSweepTime > FINE_SWEEP_INTERVAL_MS;
+
+        for (int si = 0; si < starts.length; si++) {
+            int start = starts[si];
+
+            double[] preambleFit = estimatePreamblePeriod(samples, times, count, threshold,
+                    start, preambleLen, symbolMs);
+            if (preambleFit != null) {
+                double fp = preambleFit[1];
+                // Reject clearly implausible fits (missed/aliased edges). A real
+                // transmitter runs close to nominal (small scheduler overhead).
+                if (fp < symbolMs * 0.80 || fp > symbolMs * 1.20) {
+                    preambleFit = null;
+                }
             }
-            // A fully valid payload is conclusive; do not keep paying for the
-            // remaining periods on every frame of a long burst.
-            if (best.score >= groups) break;
-        }
+            if (preambleFit != null) {
+                // A real preamble is at the start of the burst. Fits found deep in
+                // the payload are spurious rising-edge patterns, not preambles.
+                long earliest = times[starts[0]];
+                if (preambleFit[0] > earliest + 15000 || preambleFit[0] < earliest - 2000) {
+                    preambleFit = null;
+                }
+            }
+            if (preambleFit != null) preambleFitLog = preambleFit;
 
-        // The integer grid cannot land on a cadence that is not a round number,
-        // and the transmitter's real cadence almost never is. Each symbol is the
-        // nominal sleep plus the torch toggle call and scheduler latency, which
-        // measured 204.7 ms against a nominal 200 ms (2.3%). Over a 984-symbol
-        // burst 2.3% is 23 symbols of drift, so even the correct phase fails the
-        // grid search. The preamble's rising edges give the true period to
-        // within a couple of milliseconds; a fine sweep around it (which also
-        // covers the nominal) closes the residual. The window is sized by the
-        // sleep skew this device could produce, not by the fit's own accuracy,
-        // so a failed fit (e.g. a preamble that does not alternate because the
-        // exposure pumps) still leaves the nominal reachable.
-        double[] preambleFit = estimatePreamblePeriod(samples, times, count, threshold,
-                start, preambleLen, symbolMs);
-        double fineLo = Math.min(symbolMs, preambleFit != null ? preambleFit[1] : symbolMs)
-                - FINE_WINDOW_MARGIN_MS;
-        double fineHi = Math.max(symbolMs, preambleFit != null ? preambleFit[1] : symbolMs)
-                + FINE_WINDOW_MARGIN_MS;
+            // The receiver has "captured the payload" only when the buffer is long
+            // enough for the *longest* period we are about to test, not merely the
+            // nominal 300 ms. In the 23:39 run the preamble measured 307.54 ms while
+            // the transmitter ran at 308.1 ms; at 292.8 s of buffer the 307.5 ms
+            // grid could not read 960 line bits yet, so only a bogus 292.72 ms grid
+            // fitted and scored 84/192. Waiting for the preamble-derived period
+            // (plus 1%) leaves the real grid eligible before the deadline.
+            double capturePeriod = Math.max(symbolMs,
+                    preambleFit != null ? preambleFit[1] : symbolMs) * 1.01;
+            boolean payloadCaptured = times[start]
+                    + (long) ((preambleLen + expectedBits) * capturePeriod + 2 * nominalFrame)
+                    <= times[count - 1];
+            if (payloadCaptured) anyCaptured = true;
 
-        // The sweep only makes sense once the whole payload is in the buffer -
-        // until then every candidate grid reads partially and scores ~randomly -
-        // and it is the most expensive thing done per frame, so it is throttled
-        // to once a second. After capture the data never changes, so repeated
-        // sweeps are pure repeated guesses about the same buffer.
-        //
-        // Completion is judged on the nominal cadence, not the fitted one. A
-        // transmitter that runs long of nominal (the real case) means the actual
-        // payload arrives a little later than nominal predicts, but for a
-        // matched pair the sweep then opens a couple of seconds early and simply
-        // keeps re-trying until the data arrives; a fit that the preamble scan
-        // got wrong must not be able to hold the gate shut forever.
-        boolean payloadCaptured = times[start]
-                + (long) ((preambleLen + expectedBits) * symbolMs + 2 * nominalFrame)
-                <= times[count - 1];
-        if (best.score < groups && payloadCaptured) {
-            long now = System.currentTimeMillis();
-            if (now - lastFineSweepTime > FINE_SWEEP_INTERVAL_MS) {
-                lastFineSweepTime = now;
-                // Wide pass: step the period at 0.05 ms over the search window,
-                // phases within a few ms of the current best. The phase only has
-                // to land inside the wide band where the preamble alternates, so
-                // every well-centered (phase, period) pair scores full validity;
-                // the centeredness tiebreak then prefers the pair whose windows
-                // sit truly mid-symbol over a near-miss grid that reads valid
-                // but wrong (single-bit flips on a 5-bit word map to another
-                // valid word half the time, so validity alone accepts corruption).
-                for (double period = fineLo; period <= fineHi; period += FINE_PERIOD_STEP_MS) {
-                    for (double phase = best.phase - FINE_PHASE_SPAN_MS;
-                         phase <= best.phase + FINE_PHASE_SPAN_MS;
-                         phase += FINE_PHASE_STEP_MS) {
-                        consider(samples, times, count, threshold, phase, period,
+            if (!payloadCaptured) {
+                if (preambleFit != null) {
+                    consider(samples, times, count, threshold, preambleFit[0], preambleFit[1],
+                            preambleLen, expectedBits, groups, best);
+                }
+                // Partial scoring helps lock alignment before the full 5-min payload
+                // is buffered. It is expensive (it reads every available 4B5B group
+                // for each phase offset), so run it at most once a second rather
+                // than on every frame: during accumulation `allowHeavy` stays true
+                // because the fine-sweep timestamp is only refreshed once the
+                // payload is complete, and scoring every frame starves the camera.
+                if (allowHeavy && now - lastPartialScoreTime >= PARTIAL_SCORE_INTERVAL_MS) {
+                    lastPartialScoreTime = now;
+                    double[] phaseCenters = preambleFit != null
+                            ? new double[]{preambleFit[0], times[start]}
+                            : new double[]{times[start]};
+                    for (double center : phaseCenters) {
+                        for (long off = -nominalFrame * 2; off <= nominalFrame * 2; off += PHASE_STEP_MS) {
+                            int ps = scorePartial(samples, times, count, threshold,
+                                    center + off, symbolMs, preambleLen, expectedBits);
+                            if (ps > partialBestScore) {
+                                partialBestScore = ps;
+                                partialBestPhase = center + off;
+                                partialBestPeriod = symbolMs;
+                            }
+                        }
+                    }
+                }
+                continue;
+            }
+
+            // Cheap attempts for this candidate start.
+            if (preambleFit != null) {
+                consider(samples, times, count, threshold, preambleFit[0], preambleFit[1],
+                        preambleLen, expectedBits, groups, best);
+                for (double dph = -nominalFrame; dph <= nominalFrame; dph += PHASE_STEP_MS) {
+                    consider(samples, times, count, threshold, preambleFit[0] + dph, preambleFit[1],
+                            preambleLen, expectedBits, groups, best);
+                }
+            }
+            for (long offset = -nominalFrame; offset <= nominalFrame; offset += PHASE_STEP_MS) {
+                consider(samples, times, count, threshold, times[start] + offset, symbolMs,
+                        preambleLen, expectedBits, groups, best);
+                if (best.score >= groups) break;
+            }
+            // Try best partial-alignment hint once we have full payload.
+            if (partialBestScore > 0) {
+                consider(samples, times, count, threshold, partialBestPhase, partialBestPeriod,
+                        preambleLen, expectedBits, groups, best);
+                for (double dph = -nominalFrame; dph <= nominalFrame; dph += PHASE_STEP_MS) {
+                    consider(samples, times, count, threshold, partialBestPhase + dph, partialBestPeriod,
+                            preambleLen, expectedBits, groups, best);
+                    if (best.score >= groups) break;
+                }
+            }
+
+            if (best.score < groups && allowHeavy) {
+                long phaseSpan = Math.max(nominalFrame, symbolMs / 2L);
+                for (int candMs : candidateSymbolPeriodsMs(symbolMs)) {
+                    double period = candMs;
+                    for (long offset = -phaseSpan; offset <= phaseSpan; offset += PHASE_STEP_MS) {
+                        consider(samples, times, count, threshold, times[start] + offset, period,
                                 preambleLen, expectedBits, groups, best);
                     }
                     if (best.score >= groups) break;
                 }
-
-                // Refine pass: tighten the step around the wide-pass winner.
-                // Whoever won, a grid accurate to ~0.01 ms drifts well under a
-                // symbol window across the whole burst, so this both locks the
-                // center and confirms the content is decided safely away from
-                // boundaries.
-                for (double period = best.period - FINE_REFINE_SPAN_MS;
-                     period <= best.period + FINE_REFINE_SPAN_MS;
-                     period += FINE_PERIOD_STEP_REFINE_MS) {
-                    for (double phase = best.phase - FINE_PHASE_SPAN_MS / 2;
-                         phase <= best.phase + FINE_PHASE_SPAN_MS / 2;
-                         phase += FINE_PHASE_STEP_MS / 2) {
-                        consider(samples, times, count, threshold, phase, period,
-                                preambleLen, expectedBits, groups, best);
+                if (best.score < groups && preambleFit != null) {
+                    for (int candMs : candidateSymbolPeriodsMs(symbolMs)) {
+                        double period = candMs;
+                        for (long offset = -phaseSpan; offset <= phaseSpan; offset += PHASE_STEP_MS) {
+                            consider(samples, times, count, threshold, preambleFit[0] + offset, period,
+                                    preambleLen, expectedBits, groups, best);
+                        }
+                        if (best.score >= groups) break;
                     }
-                    if (best.score >= groups && best.centered >= 1.0) break;
                 }
 
-                if (best.score > 0 || lastFittedScore < 0) {
-                    Utils.log("Demodulator: period fit P=" + String.format("%.2f", best.period)
-                            + "ms phase=" + (long) best.phase + " score=" + best.score + "/" + groups
-                            + " centered=" + String.format("%.3f", best.centered));
+                if (best.score < groups) {
+                    double fineLo = Math.min(symbolMs, preambleFit != null ? preambleFit[1] : symbolMs)
+                            - FINE_WINDOW_MARGIN_MS;
+                    double fineHi = Math.max(symbolMs, preambleFit != null ? preambleFit[1] : symbolMs)
+                            + FINE_WINDOW_MARGIN_MS;
+                    double[] phaseCenters = (preambleFit != null)
+                            ? new double[]{best.phase, preambleFit[0]}
+                            : new double[]{best.phase};
+                    for (double period = fineLo; period <= fineHi; period += FINE_PERIOD_STEP_MS) {
+                        for (double center : phaseCenters) {
+                            for (double phase = center - FINE_PHASE_SPAN_MS;
+                                 phase <= center + FINE_PHASE_SPAN_MS;
+                                 phase += FINE_PHASE_STEP_MS) {
+                                consider(samples, times, count, threshold, phase, period,
+                                        preambleLen, expectedBits, groups, best);
+                            }
+                        }
+                        if (best.score >= groups) break;
+                    }
+
+                    double[] refineCenters = (preambleFit != null)
+                            ? new double[]{best.phase, preambleFit[0]}
+                            : new double[]{best.phase};
+                    for (double period = best.period - FINE_REFINE_SPAN_MS;
+                         period <= best.period + FINE_REFINE_SPAN_MS;
+                         period += FINE_PERIOD_STEP_REFINE_MS) {
+                        for (double center : refineCenters) {
+                            for (double phase = center - FINE_PHASE_SPAN_MS;
+                                 phase <= center + FINE_PHASE_SPAN_MS;
+                                 phase += FINE_PHASE_STEP_MS / 2) {
+                                consider(samples, times, count, threshold, phase, period,
+                                        preambleLen, expectedBits, groups, best);
+                            }
+                        }
+                        if (best.score >= groups && best.centered >= 1.0) break;
+                    }
+
+                    // When close to a full decode, do a tighter/finer search around
+                    // the best candidate - small phase/period nudges often fix the
+                    // last few marginal symbols.
+                    if (best.score >= groups - 4 && best.score < groups) {
+                        double bp = best.period;
+                        double bph = best.phase;
+                        for (double period = bp - 1.0; period <= bp + 1.0; period += 0.005) {
+                            for (double phase = bph - 20.0; phase <= bph + 20.0; phase += 0.5) {
+                                consider(samples, times, count, threshold, phase, period,
+                                        preambleLen, expectedBits, groups, best);
+                            }
+                            if (best.score >= groups) break;
+                        }
+                    }
                 }
+            }
+
+            if (best.score >= groups) break;
+        }
+
+        if (allowHeavy && anyCaptured) {
+            lastFineSweepTime = now;
+            try {
+                Utils.log("Demodulator: period fit P=" + String.format("%.2f", best.period)
+                        + "ms phase=" + (long) best.phase + " score=" + best.score + "/" + groups
+                        + " centered=" + String.format("%.3f", best.centered)
+                        + (preambleFitLog != null
+                        ? " preambleP=" + String.format("%.2f", preambleFitLog[1])
+                        + " preamblePh=" + (long) preambleFitLog[0]
+                        : " preambleFit=none")
+                        + " starts=" + starts.length);
+            } catch (Throwable ignored) {
+                // Host unit tests run Demodulator without Android/Utils runtime.
             }
         }
 
         lastFittedPeriodMs = best.period;
         lastFittedPhaseMs = best.phase;
         lastFittedScore = best.score;
+        lastCandidateStartCount = starts.length;
+        lastPreambleFitFound = preambleFitLog != null;
+        lastPreamblePeriodMs = preambleFitLog != null ? preambleFitLog[1] : 0;
+        lastPreamblePhaseMs = preambleFitLog != null ? preambleFitLog[0] : 0;
+        lastBestEffortGroups = groups;
 
-        if (best.bits == null || best.score < groups) return null;
+        if (best.bits == null || best.score < groups) {
+            // Keep a tolerant best-effort decode for usable bursts so the receiver
+            // can salvage them at deadline instead of dropping everything. Invalid
+            // 4B5B groups become erasure-marked tokens for the recovery model.
+            if (best.bits != null && worthSalvaging(best.score, groups)) {
+                boolean[] groupOk = new boolean[groups];
+                int[] bytes = decodeLineBitsTolerant(best.bits, groupOk);
+                if (bytes != null) {
+                    boolean[] byteValid = groupOkToByteValid(groupOk, bytes.length);
+                    int invalidGroups = 0;
+                    for (boolean ok : groupOk) if (!ok) invalidGroups++;
+                    int invalidBytes = 0;
+                    for (boolean ok : byteValid) if (!ok) invalidBytes++;
+                    lastBestEffortBytes = bytes;
+                    lastByteValid = byteValid;
+                    lastBestEffortGroups = groups;
+                    lastBestEffortScore = best.score;
+                    lastBestEffortInvalidGroups = invalidGroups;
+                    lastBestEffortInvalidBytes = invalidBytes;
+                }
+            }
+            return null;
+        }
+        lastBestEffortBytes = null;
+        lastByteValid = null;
         return decodeLineBits(best.bits);
     }
 
@@ -335,6 +471,23 @@ final class Demodulator {
         double period = (n * sxy - sx * sy) / den;
         if (period <= 0 || period > 2000) return null;
         double phase0 = (sy - period * sx) / n;
+
+        // Validate the fitted grid actually looks like an alternating preamble.
+        // Random payload rising edges can produce a plausible period fit; reject
+        // those so we don't lock onto mid-burst data.
+        int mismatches = 0;
+        for (int k = 0; k < preambleLen; k++) {
+            double symStart = phase0 + k * period;
+            double from = symStart + period * SAMPLE_INSET;
+            double to = symStart + period * (1.0 - SAMPLE_INSET);
+            if (to > times[count - 1]) { mismatches++; continue; }
+            int bit = decide(samples, times, count, from, to, threshold);
+            int expected = ((k & 1) == 0) ? 1 : 0;
+            if (bit != expected) {
+                mismatches++;
+                if (mismatches > 2) return null;
+            }
+        }
         return new double[]{phase0, period};
     }
 
@@ -374,6 +527,29 @@ final class Demodulator {
     static volatile double lastFittedPeriodMs;
     static volatile double lastFittedPhaseMs;
     static volatile int lastFittedScore;
+    static volatile int lastCandidateStartCount;
+    static volatile boolean lastPreambleFitFound;
+    static volatile double lastPreamblePeriodMs;
+    static volatile double lastPreamblePhaseMs;
+    /** Best-effort decode from the last demodulate call (may include erasures). */
+    static volatile int[] lastBestEffortBytes;
+    static volatile boolean[] lastByteValid;
+    static volatile int lastBestEffortGroups;
+    static volatile int lastBestEffortScore;
+    static volatile int lastBestEffortInvalidGroups;
+    static volatile int lastBestEffortInvalidBytes;
+
+    /**
+     * Minimum 4B5B validity needed before a failed decode is worth salvaging.
+     *
+     * <p>Random 5-bit words land on one of the 16 defined 4B5B codes about half
+     * the time, so a 50% score carries no information. Keep a margin above that
+     * chance floor: 60% or "at most 64 broken groups" accepts a 144/192 run while
+     * still rejecting the 99/192 spurious-fit run.
+     */
+    static boolean worthSalvaging(int score, int groups) {
+        return score >= Math.max(groups - 64, (groups * 60) / 100);
+    }
 
     /** Resolution of the fine period sweep. */
     private static final double FINE_PERIOD_STEP_MS = 0.05;
@@ -383,7 +559,7 @@ final class Demodulator {
 
     /** Phase grid and half-span used around the current best fit. */
     private static final double FINE_PHASE_STEP_MS = 2;
-    private static final double FINE_PHASE_SPAN_MS = 4;
+    private static final double FINE_PHASE_SPAN_MS = 12;
 
     /** Half-span of the tight pass around the wide-pass winner. */
     private static final double FINE_REFINE_SPAN_MS = 0.6;
@@ -392,9 +568,15 @@ final class Demodulator {
     private static final double FINE_WINDOW_MARGIN_MS = 12;
 
     /** How often the (expensive) fine period sweep may run, in ms. */
-    private static final long FINE_SWEEP_INTERVAL_MS = 1000;
+    /** Full-payload sweeps are expensive; once every 3 s is enough within the deadline slack. */
+    private static final long FINE_SWEEP_INTERVAL_MS = 3000;
 
     private static volatile long lastFineSweepTime = -10_000;
+
+    /** How often the (expensive) accumulation-time partial scoring may run, in ms. */
+    private static final long PARTIAL_SCORE_INTERVAL_MS = 1000;
+
+    private static volatile long lastPartialScoreTime = -10_000;
 
     /** Fraction of each symbol skipped at its edges when sampling. */
     private static final double SAMPLE_INSET = 0.20;
@@ -424,20 +606,33 @@ final class Demodulator {
     private static int[] readBits(float[] samples, long[] times, int count, float threshold,
                                   double phase, double period, int preambleLen,
                                   int expectedBits) {
-        int[] bits = new int[expectedBits];
-        for (int k = 0; k < preambleLen + expectedBits; k++) {
+        if (count <= 0) return null;
+        // Fast reject: if the last required symbol window is not yet in the buffer,
+        // the full payload cannot be read. Avoid allocating/sampling during the long
+        // accumulation phase (most of the burst).
+        double lastTo = phase + (preambleLen + expectedBits) * period - period * SAMPLE_INSET;
+        if (lastTo > times[count - 1]) {
+            return null; // burst incomplete
+        }
+        // Validate the alternating preamble without allocating the payload array.
+        // Allow a small number of mismatches for noisy single-sample edges.
+        int preambleErrors = 0;
+        for (int k = 0; k < preambleLen; k++) {
             double symStart = phase + k * period;
             double from = symStart + period * SAMPLE_INSET;
             double to = symStart + period * (1.0 - SAMPLE_INSET);
-            if (to > times[count - 1]) {
-                return null; // burst ended early
-            }
             int bit = decide(samples, times, count, from, to, threshold);
-            if (k < preambleLen) {
-                if (bit != ((k & 1) == 0 ? 1 : 0)) return null;
-            } else {
-                bits[k - preambleLen] = bit;
+            if (bit != ((k & 1) == 0 ? 1 : 0)) {
+                preambleErrors++;
+                if (preambleErrors > 2) return null;
             }
+        }
+        int[] bits = new int[expectedBits];
+        for (int k = 0; k < expectedBits; k++) {
+            double symStart = phase + (preambleLen + k) * period;
+            double from = symStart + period * SAMPLE_INSET;
+            double to = symStart + period * (1.0 - SAMPLE_INSET);
+            bits[k] = decide(samples, times, count, from, to, threshold);
         }
         return bits;
     }
@@ -459,6 +654,52 @@ final class Demodulator {
         return score;
     }
 
+    /** Score as many complete 4B5B groups as are available in the buffer. */
+    private static int scorePartial(float[] samples, long[] times, int count, float threshold,
+                                    double phase, double period, int preambleLen, int expectedBits) {
+        if (count <= 0) return -1;
+        // Check preamble (allow up to 2 mismatches, same as readBits).
+        int preambleErrors = 0;
+        for (int k = 0; k < preambleLen; k++) {
+            double symStart = phase + k * period;
+            double from = symStart + period * SAMPLE_INSET;
+            double to = symStart + period * (1.0 - SAMPLE_INSET);
+            if (to > times[count - 1]) return -1;
+            int bit = decide(samples, times, count, from, to, threshold);
+            if (bit != ((k & 1) == 0 ? 1 : 0)) {
+                preambleErrors++;
+                if (preambleErrors > 2) return -1;
+            }
+        }
+        int maxGroups = expectedBits / 5;
+        int availableGroups = 0;
+        for (int g = 0; g < maxGroups; g++) {
+            int bitIdx = preambleLen + g * 5;
+            double symEnd = phase + (bitIdx + 5) * period - period * SAMPLE_INSET;
+            if (symEnd > times[count - 1]) break;
+            availableGroups++;
+        }
+        if (availableGroups < 20) return -1;
+        int score = 0;
+        for (int g = 0; g < availableGroups; g++) {
+            int v = 0;
+            boolean ok = true;
+            for (int i = 0; i < 5; i++) {
+                int k = preambleLen + g * 5 + i;
+                double symStart = phase + k * period;
+                double from = symStart + period * SAMPLE_INSET;
+                double to = symStart + period * (1.0 - SAMPLE_INSET);
+                v = (v << 1) | decide(samples, times, count, from, to, threshold);
+            }
+            if (FlashTransmitter.decode5b4b(v) >= 0) score++;
+        }
+        // Scale score to expected groups so it can be compared consistently, but
+        // keep it below groups to avoid premature "complete" return.
+        int scaled = (int) Math.round(score * (maxGroups / (double) availableGroups));
+        if (scaled >= maxGroups) scaled = maxGroups - 1;
+        return scaled;
+    }
+
     /** First index of a run that starts with the torch ON, or -1. */
     private static int findBurstStart(float[] samples, int count, float threshold) {
         for (int i = 0; i < count; i++) {
@@ -469,6 +710,49 @@ final class Demodulator {
             if (samples[i - 1] < threshold) return i;
         }
         return -1;
+    }
+
+    /**
+     * Collect candidate burst-start indices (rising edges into >= threshold).
+     * Multiple candidates help when a false/early trigger captured non-burst
+     * samples before the real preamble appeared later in the buffer.
+     */
+    private static int[] findBurstStartCandidates(float[] samples, int count, float threshold,
+                                                  int maxCandidates) {
+        int[] tmp = new int[Math.max(1, maxCandidates * 4)];
+        int n = 0;
+        for (int i = 0; i < count && n < tmp.length; i++) {
+            if (samples[i] < threshold) continue;
+            if (i == 0 || samples[i - 1] < threshold) {
+                tmp[n++] = i;
+            }
+        }
+        if (n == 0) return new int[0];
+        if (n <= maxCandidates) {
+            int[] out = new int[n];
+            System.arraycopy(tmp, 0, out, 0, n);
+            return out;
+        }
+        // With a single candidate the caller explicitly wants the FIRST rising
+        // edge. The generic spread code below would set out[0]=tmp[0] and then
+        // immediately overwrite it with tmp[n-1], silently selecting the LAST
+        // edge. During the preamble that last edge is already several symbols
+        // inside the burst, so estimatePreamblePeriod() validates the grid
+        // against the wrong phase and returns null - which made the 8 s
+        // confirmation reset the real burst over and over.
+        if (maxCandidates == 1) {
+            return new int[]{tmp[0]};
+        }
+        // Keep first, last, and a spread of interior candidates so we consider both
+        // early and late possible preamble starts without trying every edge.
+        int[] out = new int[maxCandidates];
+        out[0] = tmp[0];
+        out[maxCandidates - 1] = tmp[n - 1];
+        for (int k = 1; k < maxCandidates - 1; k++) {
+            int idx = (int) ((long) k * (n - 1) / (maxCandidates - 1));
+            out[k] = tmp[idx];
+        }
+        return out;
     }
 
     /**
@@ -516,6 +800,42 @@ final class Demodulator {
             out[b] = (hi << 4) | lo;
         }
         return out;
+    }
+
+    /**
+     * Tolerant 4B5B decode: invalid groups become 0 nibbles and are reported in
+     * groupOk so callers can mark affected tokens as erasures.
+     */
+    static int[] decodeLineBitsTolerant(int[] bits, boolean[] groupOk) {
+        int groups = bits.length / 5;
+        int byteCount = bits.length / 10;
+        int[] out = new int[byteCount];
+        if (groupOk != null && groupOk.length != groups) {
+            return null;
+        }
+        for (int g = 0; g < groups; g++) {
+            int v = FlashTransmitter.decode5b4b(bitsAt(bits, g * 5));
+            boolean ok = v >= 0;
+            if (groupOk != null) groupOk[g] = ok;
+            if (!ok) v = 0;
+            int b = g / 2;
+            if ((g & 1) == 0) {
+                out[b] = (v << 4) | (out[b] & 0x0F);
+            } else {
+                out[b] = (out[b] & 0xF0) | v;
+            }
+        }
+        return out;
+    }
+
+    private static boolean[] groupOkToByteValid(boolean[] groupOk, int byteCount) {
+        boolean[] bv = new boolean[byteCount];
+        for (int b = 0; b < byteCount; b++) {
+            boolean hi = b * 2 < groupOk.length && groupOk[b * 2];
+            boolean lo = b * 2 + 1 < groupOk.length && groupOk[b * 2 + 1];
+            bv[b] = hi && lo;
+        }
+        return bv;
     }
 
     private static int bitsAt(int[] bits, int offset) {

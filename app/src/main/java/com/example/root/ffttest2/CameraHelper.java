@@ -130,6 +130,16 @@ public class CameraHelper {
 	 * medium selected.
 	 */
 	public static synchronized void ensureOpticalReceiverArmed() {
+		// startMethod runs on every onResume and receiver re-arm, so a fully
+		// armed demodulator must not force another unbind/rebind cycle. Every
+		// path that releases the camera for the torch explicitly rebinds before
+		// returning, so an armed receiver here also means a bound analysis use
+		// case.
+		if (opticalReceiver != null && opticalAnalysis != null
+				&& opticalReceiver.isArmed()) {
+			Utils.log("Optical receive already armed");
+			return;
+		}
 		if (opticalReceiver == null) {
 			opticalReceiver = new OpticalReceiver();
 			opticalReceiver.setListener(MainActivity.OPTICAL_TOKENS_LISTENER);
@@ -159,11 +169,32 @@ public class CameraHelper {
 
 	/** Stop demodulating and drop the analysis use case from the next bind. */
 	public static synchronized void disarmOpticalReceiver() {
+		boolean hadAnalysis = opticalAnalysis != null;
 		if (opticalReceiver != null) {
 			opticalReceiver.disarm();
 		}
 		opticalAnalysis = null;
 		opticalReceiver = null;
+		// Dropping the use case only takes effect on the next bind. Without this
+		// the camera stays configured with an analysis stream whose receiver is
+		// gone, so the frame rate stays at the demodulator's lower setting and
+		// the preview never returns to full resolution.
+		if (hadAnalysis && boundProvider != null && boundActivity != null && imageView != null) {
+			if (android.os.Looper.myLooper() == android.os.Looper.getMainLooper()) {
+				bindCamera(boundProvider, boundActivity, imageView);
+			} else {
+				final ProcessCameraProvider provider = boundProvider;
+				final Activity activity = boundActivity;
+				final ImageView iv = imageView;
+				new android.os.Handler(android.os.Looper.getMainLooper()).post(new Runnable() {
+					@Override
+					public void run() {
+						bindCamera(provider, activity, iv);
+					}
+				});
+			}
+			Utils.log("Optical receive disarmed; camera rebound without analysis");
+		}
 	}
 
 	public static Bitmap imageProxyToBitmap(ImageProxy image) {

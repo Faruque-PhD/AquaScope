@@ -32,6 +32,11 @@ import java.util.List;
  * hybrid commit 8fe594e and is unrelated to the camera work.
  */
 public class SendChirpAsyncTask extends AsyncTask<Object, Void, Void> {
+    /** True only on a task created while this device was the sender. */
+    private final boolean senderRole;
+    /** Medium this sender started on, and the medium it actually completed on. */
+    private final Constants.CommMedium transmissionMedium;
+    private volatile Constants.CommMedium completedMedium;
     Activity av;
     int num_measurements = 0;
     Button button;
@@ -49,6 +54,11 @@ public class SendChirpAsyncTask extends AsyncTask<Object, Void, Void> {
         this.mImageView = mImageView;
         this.mImageView2 = mImageView2;
         this.TaskID = TaskID;
+        // Capture the role at construction: onPostExecute flips Constants.user to
+        // Bob, so reading it there would make every sender look like a listener.
+        this.senderRole = Constants.user == Constants.User.Alice;
+        this.transmissionMedium = Constants.currentMedium;
+        this.completedMedium = transmissionMedium;
     }
 
     @Override
@@ -107,12 +117,11 @@ public class SendChirpAsyncTask extends AsyncTask<Object, Void, Void> {
         Constants.sp1=null;
         Constants._OfflineRecorder = null;
         Constants.user  = Constants.User.Bob;
-        // Hand the channel to optical now the acoustic transmission is over, so
-        // the next one alternates. Before startMethod so the device arms its
-        // receive side for the medium it is about to listen on. Silent unless
-        // auto-switching is enabled in the UI.
-        MainActivity.autoSwitchMedium(Constants.CommMedium.ACOUSTIC);
-        MainActivity.startMethod(av);
+        // Tag the task finished before re-arming so the listener guard does not
+        // mistake the old task for a live one. A listener task reports null: it
+        // must not move the radio, only make sure a receiver is listening again.
+        MainActivity.markTaskFinished(this);
+        MainActivity.onTransmissionComplete(senderRole ? completedMedium : null);
 
         if (defaultBackground != null) { // otherwise the button will be transparent
             button.setBackground(defaultBackground);
@@ -517,7 +526,10 @@ public class SendChirpAsyncTask extends AsyncTask<Object, Void, Void> {
                 long get_valid_bin_startTime = 0;
                 int chirpLoopNumber = 0;
                 double[] feedback_signal = null;
-                do {
+                // Send at most three soundings and then decode whatever the last
+                // one produced. The old loop checked the attempt count before
+                // looking at the feedback, so a valid third ACK was thrown away.
+                while (feedback_signal == null && Constants.work && chirpLoopNumber < 3) {
                     short[] sig = PreambleGen.sounding_signal_s();
                     if (Constants.allowLog) {
                         FileOperations.writetofile(MainActivity.av, sig, Utils.genName(Constants.SignalType.Sounding, m_attempt) + ".txt");
@@ -554,15 +566,41 @@ public class SendChirpAsyncTask extends AsyncTask<Object, Void, Void> {
 
                     feedback_signal = Utils.waitForChirp(Constants.SignalType.Feedback, m_attempt, chirpLoopNumber, TaskID);
                     chirpLoopNumber++;
-                    if (chirpLoopNumber >= 3 || !Constants.work) {
-                        return -1;
+                }
+
+                if (feedback_signal == null || !Constants.work) {
+                    // Exactly one acoustic outcome per message, even though the
+                    // sounding may have been retried. A timeout is a NACK for the
+                    // acoustic expert; the optical attempt below is a separate
+                    // transmission and records its own result.
+                    if (Constants.work) {
+                        Utils.log("OFDM sender: no ACK after " + chirpLoopNumber
+                                + " sounding(s)"
+                                + (Constants.moeEnabled ? "; MoE optical fallback allowed"
+                                        : "; manual mode, staying on acoustic"));
+                        MoE.recordResult(false, Constants.CommMedium.ACOUSTIC);
+                        if (Constants.moeEnabled && sendOpticalFallback()) {
+                            completedMedium = Constants.CommMedium.OPTICAL;
+                            return 0;
+                        }
                     }
-                } while (feedback_signal == null);
+                    return -1;
+                }
 
                 double[] seg = Utils.segment(feedback_signal,0,24000-1);
                 double[] xcorr_out = Utils.xcorr_online(tx_preamble, seg);
 
-                int[] valid_bins = FeedbackSignal.extractSignalHelper(feedback_signal, (int)xcorr_out[1], m_attempt);
+                FeedbackSignal.AckResult ack = FeedbackSignal.extractSignal(
+                        feedback_signal, (int)xcorr_out[1], m_attempt);
+                int[] valid_bins = ack.bins;
+                boolean acousticAck = ack.isValid();
+                Utils.log("OFDM sender: ACK " + (acousticAck ? "received" : "unusable")
+                        + " after " + chirpLoopNumber + " sounding(s), bins="
+                        + Arrays.toString(valid_bins));
+                MoE.recordResult(acousticAck, ack.channelQuality, Constants.CommMedium.ACOUSTIC);
+                if (acousticAck) {
+                    completedMedium = Constants.CommMedium.ACOUSTIC;
+                }
 
                 // $ ofdm time get valid bin time
                 long validBinTime = 0;
@@ -593,6 +631,7 @@ public class SendChirpAsyncTask extends AsyncTask<Object, Void, Void> {
             }
             else if (Constants.user.equals(Constants.User.Bob)) {
                 int chirpLoopNumber = 0;
+                ChannelEstimate.Quality preambleQuality = null;
                 int[] valid_bins = null;
                 double[] sounding_signal = null;
                 do {
@@ -604,16 +643,29 @@ public class SendChirpAsyncTask extends AsyncTask<Object, Void, Void> {
                     double[] seg = Utils.segment(sounding_signal,0,24000-1);
                     double[] xcorr_out = Utils.xcorr_online(tx_preamble, seg);
 
-                    valid_bins = ChannelEstimate.extractSignal_withsymbol_helper(av, sounding_signal, (int)xcorr_out[1], m_attempt);
+                    preambleQuality = ChannelEstimate.estimate(
+                            av, sounding_signal, (int)xcorr_out[1], m_attempt);
+                    valid_bins = preambleQuality.selected;
                     chirpLoopNumber++;
 
                     if (!Constants.work) {
                         return -1;
                     }
                 } while (valid_bins == null || valid_bins.length == 0 || valid_bins[0] == -1);
+                if (preambleQuality == null) {
+                    return -1;
+                }
 
                 short[] feedback = FeedbackSignal.encodeFeedbackSignal(valid_bins[0], valid_bins[valid_bins.length - 1],
                         Constants.fbackTime, true, m_attempt);
+
+                // Make the acoustic handshake visible: a sender that waits for
+                // three soundings and then gives up needs to be able to tell from
+                // the receiver's log whether the preamble was decoded and the
+                // ACK was actually transmitted.
+                Utils.log("OFDM receiver: sounding decoded, sending ACK bins ["
+                        + valid_bins[0] + ", " + valid_bins[valid_bins.length - 1]
+                        + "] (preamble quality=" + preambleQuality.channelQuality + ")");
 
                 Constants.sp1 = new AudioSpeaker(av, feedback, Constants.fs, 0, feedback.length, false);
                 appendToLog(Constants.SignalType.Feedback.toString());
@@ -626,6 +678,12 @@ public class SendChirpAsyncTask extends AsyncTask<Object, Void, Void> {
                 if (Constants.SEND_DATA) {
                     data_signal = Utils.waitForData(Constants.SignalType.DataRx, m_attempt, 0, TaskID);
                 }
+                boolean dataOk = !Constants.SEND_DATA || data_signal != null;
+                // One acoustic outcome for the whole message. The SNR comes from
+                // the preamble that carried it, so the router learns both whether
+                // this message arrived and how good the channel was.
+                MoE.recordResult(dataOk, dataOk ? preambleQuality.channelQuality : 0,
+                        Constants.CommMedium.ACOUSTIC);
                 if (data_signal!=null) {
                     long[] embeddings = Decoder.decode_helper(av, data_signal, valid_bins,m_attempt);
                     // recover
@@ -795,7 +853,7 @@ public class SendChirpAsyncTask extends AsyncTask<Object, Void, Void> {
 
                 int chirpLoopNumber = 0;
                 double[] feedback_signal = null;
-                do {
+                while (feedback_signal == null && Constants.work && chirpLoopNumber < 3) {
                     short[] sig = PreambleGen.sounding_signal_s();
                     if (Constants.allowLog) {
                         FileOperations.writetofile(MainActivity.av, sig, Utils.genName(Constants.SignalType.Sounding, m_attempt) + ".txt");
@@ -823,15 +881,28 @@ public class SendChirpAsyncTask extends AsyncTask<Object, Void, Void> {
 
                     feedback_signal = Utils.waitForChirp(Constants.SignalType.Feedback, m_attempt, chirpLoopNumber, TaskID);
                     chirpLoopNumber++;
-                    if (chirpLoopNumber >= 3 || !Constants.work) {
-                        return -1;
+                }
+                if (feedback_signal == null || !Constants.work) {
+                    if (Constants.work) {
+                        Utils.log("OFDM sender (timeout variant): no ACK after "
+                                + chirpLoopNumber + " sounding(s)");
+                        MoE.recordResult(false, Constants.CommMedium.ACOUSTIC);
                     }
-                } while (feedback_signal == null);
+                    return -1;
+                }
 
                 double[] seg = Utils.segment(feedback_signal,0,24000-1);
                 double[] xcorr_out = Utils.xcorr_online(tx_preamble, seg);
 
-                int[] valid_bins = FeedbackSignal.extractSignalHelper(feedback_signal, (int)xcorr_out[1], m_attempt);
+                FeedbackSignal.AckResult ack = FeedbackSignal.extractSignal(
+                        feedback_signal, (int)xcorr_out[1], m_attempt);
+                int[] valid_bins = ack.bins;
+                Utils.log("OFDM sender (timeout variant): ACK " + (ack.isValid() ? "received" : "unusable")
+                        + ", bins=" + Arrays.toString(valid_bins));
+                MoE.recordResult(ack.isValid(), ack.channelQuality, Constants.CommMedium.ACOUSTIC);
+                if (ack.isValid()) {
+                    completedMedium = Constants.CommMedium.ACOUSTIC;
+                }
 
                 // $ ofdm time get valid bin time
                 final long validBinTime = SystemClock.elapsedRealtime() - get_valid_bin_startTime;
@@ -855,6 +926,7 @@ public class SendChirpAsyncTask extends AsyncTask<Object, Void, Void> {
             }
             else if (Constants.user.equals(Constants.User.Bob)) {
                 int chirpLoopNumber = 0;
+                ChannelEstimate.Quality preambleQuality = null;
                 int[] valid_bins = null;
                 double[] sounding_signal = null;
                 do {
@@ -866,7 +938,9 @@ public class SendChirpAsyncTask extends AsyncTask<Object, Void, Void> {
                     double[] seg = Utils.segment(sounding_signal,0,24000-1);
                     double[] xcorr_out = Utils.xcorr_online(tx_preamble, seg);
 
-                    valid_bins = ChannelEstimate.extractSignal_withsymbol_helper(av, sounding_signal, (int)xcorr_out[1], m_attempt);
+                    preambleQuality = ChannelEstimate.estimate(
+                            av, sounding_signal, (int)xcorr_out[1], m_attempt);
+                    valid_bins = preambleQuality.selected;
                     chirpLoopNumber++;
 
                     if (!Constants.work) {
@@ -874,6 +948,9 @@ public class SendChirpAsyncTask extends AsyncTask<Object, Void, Void> {
                     }
 
                 } while (valid_bins == null || valid_bins.length == 0 || valid_bins[0] == -1);
+                if (preambleQuality == null) {
+                    return -1;
+                }
 
                 if (Utils.check_pass_timeout()) {
                     Utils.logd("Pass time out waiting init" + Constants.scheme.name() + ": " + Constants.datacollection_current_instance_index + " " + Constants.datacollection_time_out_map[Constants.datacollection_current_instance_index]);
@@ -881,6 +958,14 @@ public class SendChirpAsyncTask extends AsyncTask<Object, Void, Void> {
 
                 short[] feedback = FeedbackSignal.encodeFeedbackSignal(valid_bins[0], valid_bins[valid_bins.length - 1],
                         Constants.fbackTime, true, m_attempt);
+
+                // Make the acoustic handshake visible: a sender that waits for
+                // three soundings and then gives up needs to be able to tell from
+                // the receiver's log whether the preamble was decoded and the
+                // ACK was actually transmitted.
+                Utils.log("OFDM receiver: sounding decoded, sending ACK bins ["
+                        + valid_bins[0] + ", " + valid_bins[valid_bins.length - 1]
+                        + "] (preamble quality=" + preambleQuality.channelQuality + ")");
 
                 Constants.sp1 = new AudioSpeaker(av, feedback, Constants.fs, 0, feedback.length, false);
                 appendToLog(Constants.SignalType.Feedback.toString());
@@ -893,6 +978,9 @@ public class SendChirpAsyncTask extends AsyncTask<Object, Void, Void> {
                 if (Constants.SEND_DATA) {
                     data_signal = Utils.waitForData_with_timeout(Constants.SignalType.DataRx, m_attempt, 0, TaskID);
                 }
+                boolean dataOk = !Constants.SEND_DATA || data_signal != null;
+                MoE.recordResult(dataOk, dataOk ? preambleQuality.channelQuality : 0,
+                        Constants.CommMedium.ACOUSTIC);
                 if (data_signal!=null) {
                     long[] embeddings = Decoder.decode_helper(av, data_signal, valid_bins,m_attempt);
                     // recover
@@ -1254,6 +1342,27 @@ public class SendChirpAsyncTask extends AsyncTask<Object, Void, Void> {
         }
 
 
+    }
+
+    /** Send the pending image optically when OFDM sounding receives no ACK. */
+    private boolean sendOpticalFallback() {
+        Bitmap bitmap = MainActivity.resolveSendBitmap();
+        if (bitmap == null) return false;
+        boolean released = false;
+        try {
+            long[] tokens = Utils.encode_image(bitmap);
+            if (tokens == null || tokens.length == 0) return false;
+            released = CameraHelper.releaseForTorch();
+            boolean sent = OpticalTransceiver.send(av, tokens);
+            MoE.recordResult(sent, Constants.CommMedium.OPTICAL);
+            Utils.log("OFDM sounding/ACK timeout; optical fallback " + (sent ? "sent" : "failed"));
+            return sent;
+        } catch (Throwable t) {
+            Utils.log("OFDM optical fallback failed: " + t);
+            return false;
+        } finally {
+            if (released) CameraHelper.rebindAfterTorch();
+        }
     }
 
     public static void sleep(int s) {

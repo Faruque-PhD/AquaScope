@@ -107,6 +107,12 @@ public class MainActivity extends AppCompatActivity implements SensorEventListen
     private Sensor gyroscope;
     static Activity av;
     static boolean started=false;
+    /**
+     * True while a SendChirpAsyncTask is running as the acoustic listener. Kept
+     * separate from {@link #started}, which is also set for one-shot transmit
+     * tasks, so receiver re-arming never starts a second microphone loop.
+     */
+    static boolean acousticTaskRunning=false;
 
     // these can be put into constants
     public static ImageView mImageView;
@@ -698,7 +704,8 @@ public class MainActivity extends AppCompatActivity implements SensorEventListen
     private static long lastUserMessageAt = 0L;
 
     /**
-     * Kept so {@link #autoSwitchMedium} can detach it while it moves the radio.
+     * Kept so {@link #onTransmissionComplete} can detach it when reflecting the
+     * medium that actually carried the last message.
      * Needed because {@code RadioGroup.check()} does not make one clean
      * transition: it fires the group listener an extra time with the id that was
      * checked <em>before</em> the change, so a programmatic move from optical to
@@ -711,61 +718,50 @@ public class MainActivity extends AppCompatActivity implements SensorEventListen
     /**
      * Show which medium is in charge and whether the router is allowed to change
      * it. The label does not attempt to say why the medium is what it is - that
-     * is in the log, where {@code MoE auto-switch target} carries the sensor
-     * scores behind the decision.
+     * is in the log, where {@code MoE decide} carries the sensor scores behind
+     * the decision.
      */
     private void updateMoeStatus() {
-        TextView status = findViewById(R.id.textview_moe_status);
-        if (status == null) {
-            return;
-        }
-        String mode = Constants.moeEnabled ? "auto" : "manual";
-        status.setText("Medium: " + Constants.currentMedium + " (" + mode + ")");
+        updateMoeStatusOnUi();
     }
 
     /**
-     * Hand the next transmission to the other channel, if auto-switching is on.
+     * Record that a transmission finished and make sure a receiver is listening
+     * again.
      *
-     * <p>Called when a transmission has finished, so a send on one medium
-     * immediately arms the other. The radio group is updated rather than only
-     * mutating {@link Constants#currentMedium}, because the receiver side is
-     * driven from the radio listener ({@code applyMediumToReceiver}); changing the
-     * flag alone would leave the demodulator and microphone as they were.
+     * <p>The routing decision itself happens once, at send start, in
+     * {@link #startMethod(Activity)}. This method deliberately does not ask the
+     * router to choose again: it only reflects the medium that actually carried
+     * the message in the UI/last-medium state, then re-arms the receiver. The
+     * next send decides from that updated state, so a tie probes the other
+     * expert instead of the same one forever.
      *
-     * <p>Silent when auto-switching is off, so this can be called unconditionally
-     * from every task completion without changing default behaviour.
+     * <p>Pass {@code null} from a receiver/listener task. A listener must not
+     * move the radio, only restart itself if it finished.
      */
-    public static void autoSwitchMedium(Constants.CommMedium completedOn) {
-        if (!Constants.moeEnabled) {
-            return;
-        }
-        // The router picks the next medium from the live sensor scores rather
-        // than flipping blindly: turbidity vetoes optical, noise vetoes acoustic,
-        // and with neither active it alternates.
-        final Constants.CommMedium next = MoE.autoSwitchTarget(completedOn);
-        // Safe from any thread: the receive-side wiring all happens on the UI
-        // thread below, because it touches views and the radio listener.
-        Constants.currentMedium = next;
-        if (av != null) {
-            PreferenceManager.getDefaultSharedPreferences(av)
-                    .edit().putString("medium", next.toString()).apply();
-        }
+    public static void onTransmissionComplete(final Constants.CommMedium completedOn) {
         Runnable apply = new Runnable() {
             @Override
             public void run() {
-                RadioGroup group = (av == null) ? null : av.findViewById(R.id.radio_medium);
-                if (group != null) {
-                    // Move the radio with the listener detached: RadioGroup fires
-                    // an extra callback carrying the previously-checked id, which
-                    // would arm and re-bind the receive side twice for a single
-                    // switch. The work the listener would have done is then done
-                    // once, explicitly, below.
-                    group.setOnCheckedChangeListener(null);
-                    try {
-                        group.check(next == Constants.CommMedium.OPTICAL
-                                ? R.id.radio_optical : R.id.radio_acoustic);
-                    } finally {
-                        group.setOnCheckedChangeListener(mediumListener);
+                if (Constants.moeEnabled && completedOn != null) {
+                    Constants.currentMedium = completedOn;
+                    if (av != null) {
+                        PreferenceManager.getDefaultSharedPreferences(av)
+                                .edit().putString("medium", completedOn.toString()).apply();
+                    }
+                    RadioGroup group = (av == null) ? null : av.findViewById(R.id.radio_medium);
+                    if (group != null) {
+                        // Move the radio with the listener detached: RadioGroup
+                        // fires an extra callback carrying the previously-checked
+                        // id, which would arm and re-bind the receive side twice
+                        // for a single switch.
+                        group.setOnCheckedChangeListener(null);
+                        try {
+                            group.check(completedOn == Constants.CommMedium.OPTICAL
+                                    ? R.id.radio_optical : R.id.radio_acoustic);
+                        } finally {
+                            group.setOnCheckedChangeListener(mediumListener);
+                        }
                     }
                 }
                 applyMediumToReceiver();
@@ -776,8 +772,26 @@ public class MainActivity extends AppCompatActivity implements SensorEventListen
             apply.run();
         } else if (av != null) {
             av.runOnUiThread(apply);
+        } else {
+            Utils.log("onTransmissionComplete: no activity to re-arm the receiver");
         }
-        Utils.log("MoE auto-switch: " + completedOn + " transmission finished, next medium = " + next);
+        Utils.log("Transmission finished on " + (completedOn == null ? "receiver" : completedOn)
+                + "; next send will route from medium " + Constants.currentMedium);
+    }
+
+    /**
+     * Clear the bookkeeping for a finished task. Only the task that is still
+     * current may clear the flags, otherwise an old task completing after a new
+     * one started would make the UI think nothing is running.
+     */
+    static void markTaskFinished(AsyncTask<?, ?, ?> task) {
+        if (Constants.task != task) {
+            return;
+        }
+        Constants.task = null;
+        started = false;
+        acousticTaskRunning = false;
+        Utils.log("task finished; receiver flags cleared");
     }
 
     /** Refresh the status label; must run on the UI thread. */
@@ -787,7 +801,8 @@ public class MainActivity extends AppCompatActivity implements SensorEventListen
         }
         TextView status = av.findViewById(R.id.textview_moe_status);
         if (status != null) {
-            status.setText("Medium: " + Constants.currentMedium + " (auto)");
+            String mode = Constants.moeEnabled ? "auto" : "manual";
+            status.setText("Medium: " + Constants.currentMedium + " (" + mode + ")");
         }
     }
 
@@ -1121,12 +1136,26 @@ public class MainActivity extends AppCompatActivity implements SensorEventListen
         if (Constants.user == null || !Constants.user.equals(Constants.User.Bob)) {
             return;
         }
+        // The sender and receiver run independent routers, so while the MoE is
+        // enabled the receiver cannot know which medium the next sender will
+        // choose. Keep both ears open: the microphone loop and the camera
+        // demodulator are cheap to run together and whichever message arrives
+        // first is decoded.
+        if (Constants.moeEnabled) {
+            CameraHelper.ensureOpticalReceiverArmed();
+            if (!acousticTaskRunning) {
+                startAcousticTask(MainActivity.av);
+            }
+            return;
+        }
+        // Manual mode keeps the radio a hard veto: only the selected receiver
+        // is armed.
         if (Constants.currentMedium == Constants.CommMedium.OPTICAL) {
             stopAcousticTask("medium switched to optical");
             CameraHelper.ensureOpticalReceiverArmed();
         } else {
             CameraHelper.disarmOpticalReceiver();
-            if (!started) {
+            if (!acousticTaskRunning) {
                 startAcousticTask(MainActivity.av);
             }
         }
@@ -1135,12 +1164,12 @@ public class MainActivity extends AppCompatActivity implements SensorEventListen
     /**
      * Stop the acoustic listen loop if one is running.
      *
-     * <p>{@code started} is cleared as well, otherwise {@link #startMethod(Activity)}
+     * <p>The flags are cleared as well, otherwise {@link #startMethod(Activity)}
      * would believe the receiver is already listening and refuse to open the
      * microphone again when the user switches back to acoustic.
      */
     private static void stopAcousticTask(String reason) {
-        if (!started) {
+        if (!acousticTaskRunning) {
             return;
         }
         AsyncTask<?, ?, ?> task = Constants.task;
@@ -1148,6 +1177,7 @@ public class MainActivity extends AppCompatActivity implements SensorEventListen
             task.cancel(true);
             Constants.task = null;
         }
+        acousticTaskRunning = false;
         started = false;
         Constants.work = false;
         Utils.log("stopped acoustic listen loop (" + reason + ")");
@@ -1161,7 +1191,11 @@ public class MainActivity extends AppCompatActivity implements SensorEventListen
      * otherwise it never opens the microphone.
      */
     private static void startAcousticTask(Activity av) {
+        if (acousticTaskRunning) {
+            return;
+        }
         started = true;
+        acousticTaskRunning = true;
         Constants.ts = System.currentTimeMillis();
         Constants.work = true;
         String formattedNow;
@@ -1191,25 +1225,104 @@ public class MainActivity extends AppCompatActivity implements SensorEventListen
      * multi-second forward passes, and ImageAnalysis calls this straight from the
      * camera callback.
      */
-    public static void decodeOpticalTokens(final long[] embeddings) {
+    /** Map the Tx-protocol spinner position to the modulation it selects. */
+    private static Constants.Modulation modulationFromSpinner(int position) {
+        switch (position) {
+            case 0: return Constants.Modulation.LoRa;          // Proposed / CSS
+            case 1: return Constants.Modulation.OFDM_freq_adapt; // OFDM with adaptation
+            case 2: return Constants.Modulation.OFDM_freq_all;   // OFDM without adaptation
+            case 3: return Constants.Modulation.Noise;
+            case 4: return Constants.Modulation.Chirp;
+            default: return null;
+        }
+    }
+
+    /**
+     * Reconstruct the optical image in two independent steps, mirroring the
+     * acoustic receiver: the first view is the raw codebook decode of the tokens
+     * as received, the second is the same decode after error recovery.
+     *
+     * <p>The two steps are deliberately separate. A missing or failing recovery
+     * checkpoint must not take the simple reconstruction down with it, and a
+     * token the demodulator flagged as invalid must be handed to the recovery
+     * model as the 4096 erasure marker rather than as a plausible-looking but
+     * wrong codeword.
+     */
+    public static void decodeOpticalTokens(final long[] embeddings, final boolean[] tokenValid) {
         if (embeddings == null || embeddings.length == 0) {
             Utils.log("Optical: no tokens to decode");
+            showUserMessage(av, "Optical: no tokens to decode");
             return;
         }
         new Thread(new Runnable() {
             @Override
             public void run() {
+                // The receiver may have armed before checkpoints were installed or
+                // before a failed startup load was retried. Retry here so a
+                // correctly placed decoder is usable without force-stopping.
+                if (Constants.newDecoder == null && av instanceof MainActivity) {
+                    Utils.log("Optical decode: decoder not loaded, retrying codec load");
+                    ((MainActivity) av).load_all_image_codec_models();
+                }
+
+                // Step 1: simple reconstruction from the tokens exactly as they
+                // arrived. No transformer is needed for this image.
+                boolean rawShown = false;
                 try {
-                    long[] prediction = Utils.transformer_recover(embeddings);
-                    // before recover
-                    Utils.decode_image_receiver(embeddings, mImageView, true);
-                    // after recover
-                    Utils.decode_image_receiver(prediction, mImageView2, false);
-                    Utils.log("Receiver_Latency_Str: " + Constants.Receiver_Latency_Str);
-                    showUserMessage(av, "Optical image received");
+                    // The optical receiver uses 4096 for erased tokens so the
+                    // recovery model knows where the errors were. That symbol is
+                    // illegal for the decoder embedding, so the raw view gets a
+                    // safe copy while the original array is kept for recovery.
+                    long[] rawTokens = Utils.toDecoderSafeTokens(embeddings);
+                    rawShown = Utils.decode_image_receiver(rawTokens, mImageView, true);
+                    Utils.log("Optical: raw-token decode " + (rawShown ? "succeeded" : "failed")
+                            + " for " + rawTokens.length + " tokens");
                 } catch (Throwable t) {
-                    Utils.log("Optical decode failed: " + t);
-                    showUserMessage(av, "Optical decode failed: " + t);
+                    Utils.log("Optical raw decode failed: " + t);
+                }
+
+                // Step 2: mask the bad symbols and try the recovery model. If the
+                // checkpoint is absent or the model throws, the first image is
+                // already on screen and the log says what was unavailable.
+                boolean recoveredShown = false;
+                try {
+                    if (Utils.ensureRecoverLoaded()) {
+                        long[] masked = Arrays.copyOf(embeddings, embeddings.length);
+                        int erasures = 0;
+                        if (tokenValid != null) {
+                            for (int i = 0; i < masked.length && i < tokenValid.length; i++) {
+                                if (!tokenValid[i]) {
+                                    masked[i] = Utils.ERASURE_MARKER;
+                                    erasures++;
+                                }
+                            }
+                        }
+                        Utils.log("Optical recovery input: " + erasures + " erased tokens"
+                                + " (4096 marker), raw image " + (rawShown ? "shown" : "not shown"));
+                        long[] prediction = Utils.transformer_recover(masked);
+                        int changed = 0;
+                        if (prediction != null) {
+                            for (int i = 0; i < masked.length && i < prediction.length; i++) {
+                                if (masked[i] != prediction[i]) changed++;
+                            }
+                        }
+                        Utils.log("Optical recovery output: " + changed + " tokens changed; "
+                                + "decoding recovered image");
+                        recoveredShown = Utils.decode_image_receiver(prediction, mImageView2, false);
+                        Utils.log("Optical: recovered-token decode " + (recoveredShown ? "succeeded" : "failed"));
+                    } else {
+                        Utils.log("Optical recovery skipped: recover model unavailable (raw image "
+                                + (rawShown ? "shown" : "not shown") + ")");
+                    }
+                    Utils.log("Receiver_Latency_Str: " + Constants.Receiver_Latency_Str);
+                } catch (Throwable t) {
+                    Utils.log("Optical recovery image failed (raw image still shown): " + t);
+                }
+
+                if (rawShown || recoveredShown) {
+                    showUserMessage(av, "Optical image received");
+                } else {
+                    showUserMessage(av, "Optical tokens received but image decode failed (see logcat)");
                 }
             }
         }, "OpticalDecode").start();
@@ -1241,41 +1354,22 @@ public class MainActivity extends AppCompatActivity implements SensorEventListen
                         Utils.log("Optical link check received tokens: [" + got + "]");
                         return;
                     }
-                    decodeOpticalTokens(tokens);
+                    decodeOpticalTokens(tokens, tokenValid);
                 }
             };
 
     public static void startMethod(Activity av) {
-        // Manual medium veto. The radio group decides which channel is allowed;
-        // the MoE is not consulted. Both media are never used at once, so each
-        // transmission carries exactly one encode.
+        // The radio is the last-used medium / tie-breaker, not a hard veto while
+        // the MoE is enabled. The router makes exactly one decision per message
+        // below; when it is disabled the radio selection is used verbatim.
         Constants.CommMedium medium = Constants.currentMedium;
 
         // Bob is the receiver role and never transmits. This runs on every
         // onResume, so an optical selection on Bob must not launch a burst.
         if (Constants.user != null && Constants.user.equals(Constants.User.Bob)) {
-            // The optical receiver only needs the camera when optical is the
-            // selected medium, so tie the demodulator to the manual switch rather
-            // than leaving it bound forever.
-            if (medium == Constants.CommMedium.OPTICAL) {
-                Utils.log("Bob is the receiver; optical selection means receive-only, not transmit");
-                CameraHelper.ensureOpticalReceiverArmed();
-                // Nothing else: the acoustic loop below must not run on an optical
-                // receiver. It opens the microphone and logs a correlation value
-                // every few hundred ms, which both contradicts the medium the user
-                // picked and floods the log so fast that the optical diagnostics
-                // scroll out of the buffer.
-            } else {
-                CameraHelper.disarmOpticalReceiver();
-                Utils.log("Bob is the receiver; starting the acoustic listen loop");
-                // The receiver must still get a SendChirpAsyncTask: that task
-                // carries the acoustic listen/decode loop in its Bob branch.
-                // Returning early without creating one leaves the receiver silent,
-                // which looked identical to "the base image is never received".
-                if (!started) {
-                    startAcousticTask(av);
-                }
-            }
+            Utils.log("Bob is the receiver; arming the receive side for "
+                    + (Constants.moeEnabled ? "dual standby" : Constants.currentMedium));
+            applyMediumToReceiver();
             return;
         }
 
@@ -1283,6 +1377,14 @@ public class MainActivity extends AppCompatActivity implements SensorEventListen
         // encoder the task produces a zero-length token array, which reaches
         // decode_image and used to abort the process with "Inconsistent data
         // capacity:0 and shape number elements:64".
+        // The checkpoints are installed by hand while the app is usually already
+        // open. onCreate only attempts the load once, so files copied after that
+        // point stay invisible until the process is killed. Retry on Send before
+        // reporting them as missing.
+        if (!isCodecReady() && av instanceof MainActivity) {
+            Utils.log("Codec not loaded at startup; retrying checkpoint load from filesDir");
+            ((MainActivity) av).load_all_image_codec_models();
+        }
         if (!isCodecReady()) {
             Utils.log("startMethod aborted: generative codec not loaded (encoder="
                     + Constants.newEncoder + ", decoder=" + Constants.newDecoder + ")");
@@ -1297,8 +1399,11 @@ public class MainActivity extends AppCompatActivity implements SensorEventListen
                     + (av == null ? "com.example.aquascope" : av.getPackageName())
                     + " cp /data/local/tmp/myRecover_optimized.ptl files/";
             Utils.log("Codec checkpoints missing. Install them with: " + push);
-            showUserMessage(av, "Codec checkpoints missing. Install the .ptl files into the app's "
-                    + "filesDir (see logcat for the adb command), then restart the app.");
+            String pkg = av == null ? "com.example.aquascope" : av.getPackageName();
+            String filesDir = av == null ? "app filesDir" : av.getFilesDir().getAbsolutePath();
+            showUserMessage(av, "Need myEncode_optimized.ptl + myDecode_normal.ptl in "
+                    + filesDir + " or Android/data/" + pkg
+                    + "/files (see logcat); then press Send again.");
             return;
         }
 
@@ -1317,8 +1422,52 @@ public class MainActivity extends AppCompatActivity implements SensorEventListen
             return;
         }
 
+        if (Constants.opticalLinkCheck) {
+            // A link check exists to exercise the flash path end to end. Routing
+            // it to acoustic would test the wrong channel and, with no image to
+            // analyse, would also leave the turbidity input stale.
+            medium = Constants.CommMedium.OPTICAL;
+            Utils.log("startMethod: optical link check forces the flash channel");
+        } else if (Constants.moeEnabled) {
+            if (sendBitmap != null) SensorFusion.get(av).analyseNow(sendBitmap);
+            MoE.Decision decision = MoE.decide(medium, MoE.MessageType.NORMAL);
+            medium = decision.medium;
+            Constants.currentMedium = medium;
+            Utils.log("Send route selected by MoE: " + decision);
+        }
+        // Modulation is owned by spinner2. Do not force OFDM here: the operator
+        // may deliberately select Proposed (LoRa), OFDM without adaptation,
+        // Noise or Chirp, and overwriting that made the spinner appear dead.
+        // In manual mode re-read the spinner at send time as well, so a stale
+        // scheme left behind by a previous mode or experiment cannot silently
+        // run OFDM under a "Proposed" selection. dataCollection is exempt: its
+        // preset deliberately swaps schemes inside the task.
+        if (!Constants.moeEnabled
+                && Constants.expMode != Constants.Experiment.dataCollection
+                && Constants.spinner2 != null) {
+            Constants.Modulation selected = modulationFromSpinner(Constants.spinner2.getSelectedItemPosition());
+            if (selected != null && selected != Constants.scheme) {
+                Utils.log("startMethod: restoring Tx protocol from spinner2 ("
+                        + Constants.scheme + " -> " + selected + ")");
+                Constants.scheme = selected;
+            }
+        }
+        // Log the waveform that will actually run. In dataCollection mode the
+        // experiment preset inside SendChirpAsyncTask replaces the spinner per
+        // scheme, so call that out explicitly instead of leaving a "Proposed"
+        // spinner silently running an OFDM collection.
+        Utils.log("startMethod: Tx protocol=" + Constants.scheme
+                + " equalization=" + Constants.currentEqualizationMethod
+                + " experiment=" + Constants.expMode
+                + (Constants.expMode == Constants.Experiment.dataCollection
+                        ? " (collection preset "
+                        + Arrays.toString(Constants.all_datacollection_schemes)
+                        + " overrides the spinner inside the task)"
+                        : ""));
+
         if (medium == Constants.CommMedium.OPTICAL) {
-            Utils.log("startMethod: manual veto selected OPTICAL; sending on the flash channel only");
+            Utils.log("startMethod: sending on the flash channel only ("
+                    + (Constants.moeEnabled ? "MoE routed" : "manual selection") + ")");
             started = true;
             Constants.work = true;
             Constants.ts = System.currentTimeMillis();
@@ -1327,7 +1476,8 @@ public class MainActivity extends AppCompatActivity implements SensorEventListen
             return;
         }
 
-        Utils.log("startMethod: manual veto selected ACOUSTIC; sending on the acoustic channel only");
+        Utils.log("startMethod: sending on the acoustic channel only ("
+                + (Constants.moeEnabled ? "MoE routed" : "manual selection") + ")");
         if (Constants.expMode == Constants.Experiment.dataCollection) {
             started = true;
             Constants.work = true;
@@ -1400,6 +1550,7 @@ public class MainActivity extends AppCompatActivity implements SensorEventListen
         }
         Constants.toggleUI(true);
         started=false;
+        acousticTaskRunning=false;
     }
 
     public void FullScreencall() {
@@ -1896,9 +2047,11 @@ public class MainActivity extends AppCompatActivity implements SensorEventListen
             }
         });
 
-        // Manual medium selection. The radio group is a veto, not a suggestion:
-        // whatever is checked is the only medium a transmission may use. The MoE
-        // is deliberately not consulted here and gets plugged in later.
+        // Manual medium selection. With the MoE off this is a hard veto: the
+        // checked medium is the only one a transmission may use. With the MoE on
+        // it is the last-used medium / tie-breaker, and each send asks the router
+        // once before transmitting. The selection is still persisted either way,
+        // so a receiver comes back up on the medium the operator last chose.
         RadioGroup mediumGroup = findViewById(R.id.radio_medium);
         if (mediumGroup != null) {
             // Publish the current selection before any listener can fire, so a
@@ -1928,8 +2081,8 @@ public class MainActivity extends AppCompatActivity implements SensorEventListen
                             .edit().putString("medium", Constants.currentMedium.toString()).apply();
                     Utils.log("manual medium selection: " + Constants.currentMedium
                             + (Constants.moeEnabled
-                            ? " (auto-switch armed, not involved in this change)"
-                            : " (auto-switch off)"));
+                            ? " (last-used/tie-breaker; next send routed by MoE)"
+                            : " (hard manual veto; MoE routing off)"));
                     updateMoeStatus();
                     // Apply the switch at once rather than waiting for the next
                     // Ready or onResume. Otherwise a receiver left on acoustic
@@ -1956,20 +2109,26 @@ public class MainActivity extends AppCompatActivity implements SensorEventListen
             }
         }
 
-        // Turning this on lets each completed transmission hand the next one to
-        // the other channel, unless a sensor veto rules one of them out. Left off
-        // by default so a run stays single-medium until auto-switching is wanted.
+        // Turning this on lets the router choose the medium for each message and
+        // keeps the receiver in dual standby. Turning it off restores the radio
+        // group as a hard manual veto. The choice is persisted so a field run
+        // does not silently return to the other mode after a restart.
         Switch moeSwitch = findViewById(R.id.switch_ml_moe);
         if (moeSwitch != null) {
+            Constants.moeEnabled = PreferenceManager.getDefaultSharedPreferences(this)
+                    .getBoolean("moe_enabled", Constants.moeEnabled);
             moeSwitch.setChecked(Constants.moeEnabled);
             moeSwitch.setOnCheckedChangeListener(new CompoundButton.OnCheckedChangeListener() {
                 @Override
                 public void onCheckedChanged(CompoundButton buttonView, boolean isChecked) {
                     Constants.moeEnabled = isChecked;
-                    Utils.log("MoE auto-switch " + (isChecked
-                            ? "enabled; completed transmissions will alternate medium"
+                    PreferenceManager.getDefaultSharedPreferences(MainActivity.this)
+                            .edit().putBoolean("moe_enabled", isChecked).apply();
+                    Utils.log("MoE routing " + (isChecked
+                            ? "enabled; each message is routed and the receiver listens on both media"
                             : "disabled; medium stays on the manual selection"));
                     updateMoeStatus();
+                    applyMediumToReceiver();
                 }
             });
         }
@@ -2518,6 +2677,9 @@ public class MainActivity extends AppCompatActivity implements SensorEventListen
         Constants.stopButton = (Button) findViewById(R.id.button3);
         Constants.tv6 = (TextView) findViewById(R.id.textView6);
         av = this;
+        // The status label is first written during UI setup, before `av` is
+        // assigned, so refresh it now that the static activity reference exists.
+        updateMoeStatus();
 
         //Constants.sw2.setVisibility(View.GONE);
         // Constants.sw3.setVisibility(View.GONE);

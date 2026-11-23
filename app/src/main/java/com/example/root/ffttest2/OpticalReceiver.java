@@ -49,12 +49,21 @@ public class OpticalReceiver {
     private static final float ROI_FRACTION = 0.30f;
 
     // ---- Demodulator state --------------------------------------------------
-    private final float[] samples = new float[4096];
-    private long[] sampleTimeMs = new long[4096];
+    // A full image burst is 984 symbols * 300 ms ~= 295 s. At ~26 fps that is
+    // ~7700 samples, so a 4096-entry buffer cannot hold a complete burst and the
+    // demodulator will never see the payload end. Size for the worst realistic
+    // case (60 fps camera and a short pre-burst tail) with headroom; the arrays
+    // are only a few hundred kB.
+    private static final int MAX_SAMPLES = 32768;
+    private float[] samples = new float[MAX_SAMPLES];
+    /** ROI-max luminance, parallel to samples; a point flash shows up here, not in the mean. */
+    private float[] maxSamples = new float[MAX_SAMPLES];
+    private long[] sampleTimeMs = new long[MAX_SAMPLES];
     private int sampleCount = 0;
 
     private float ambient = Float.NaN;
     private long lastFrameMs = 0;
+    private long lastFrameWallMs = 0;
     private int frameCount = 0;
     private float frameRate = 0f;
     private long lastRateLogMs = 0;
@@ -67,7 +76,15 @@ public class OpticalReceiver {
     private volatile boolean burstInProgress = false;
     /** When the current burst was first seen; drives the decode deadline. */
     private long burstStartMs = 0;
+    /** Burst start in the same monotonic ms domain as sampleTimeMs/Demodulator. */
+    private long burstStartMonoMs = 0;
     private float signal = Float.NaN;
+    /** Peak ROI-max level seen in this burst; threshold source when demodulating max samples. */
+    private float signalMax = Float.NaN;
+    /** Set by burst detection: a point flash is visible in ROI max, a flood in ROI mean. */
+    private boolean useMaxSamples = false;
+    /** Threshold used by the last demodulate call, for the periodic diagnostic log. */
+    private volatile float lastDemodThreshold = Float.NaN;
 
     /** Set by the host so the recovered image can be displayed. */
     public interface Listener {
@@ -105,7 +122,65 @@ public class OpticalReceiver {
         burstStartMs = 0;
         burstOutcomeRecorded = false;
         signal = Float.NaN;
+        signalMax = Float.NaN;
+        useMaxSamples = false;
+        ambientMax = Float.NaN;
+        brightCandidateCount = 0;
         frameCount = 0;
+    }
+
+    /**
+     * Drop long-idle history when a real burst is confirmed.
+     *
+     * <p>The analyzer keeps collecting frames while armed, so a transmitter that
+     * starts 10 minutes later finds a nearly full buffer. If those idle samples
+     * are retained, the 295 s payload overruns the array and the preamble - the
+     * only reliable timing anchor - is shifted out before decode. A couple of
+     * seconds of pre-burst samples is enough context for edge detection while
+     * leaving the entire burst room to land.
+     */
+    private void trimBufferToBurstStart() {
+        int keepMs = 2000;
+        int tail = frameRate > 0f
+                ? (int) Math.round(frameRate * keepMs / 1000.0)
+                : (int) Math.round(Constants.opticalSymbolDurationMs / 1000.0 * 4.0);
+        int keep = Math.min(sampleCount, Math.max(8, tail + 8));
+        int drop = sampleCount - keep;
+        if (drop <= 0) return;
+        System.arraycopy(samples, drop, samples, 0, keep);
+        System.arraycopy(maxSamples, drop, maxSamples, 0, keep);
+        System.arraycopy(sampleTimeMs, drop, sampleTimeMs, 0, keep);
+        sampleCount = keep;
+        Utils.log("OpticalReceiver: trimmed " + drop + " idle samples at burst start, kept "
+                + keep + " (" + String.format("%.1f", frameRate) + "fps)");
+    }
+
+    /**
+     * Diagnostic: how many current buffered frames fall either side of the
+     * threshold, and their mean levels. A working link has a dark cluster near
+     * ambient and a bright cluster well above the threshold; if many bright
+     * frames sit just below it, slicing - not timing - is the problem.
+     */
+    private String splitStats(float thresh) {
+        if (Float.isNaN(thresh) || sampleCount == 0) return "";
+        float[] src = useMaxSamples ? maxSamples : samples;
+        int lo = 0, hi = 0;
+        double loSum = 0, hiSum = 0;
+        for (int i = 0; i < sampleCount; i++) {
+            float v = src[i];
+            if (v >= thresh) {
+                hi++;
+                hiSum += v;
+            } else {
+                lo++;
+                loSum += v;
+            }
+        }
+        if (lo == 0 || hi == 0) {
+            return " | split low=" + lo + " high=" + hi;
+        }
+        return " | split low=" + lo + "@" + String.format("%.1f", loSum / lo)
+                + " high=" + hi + "@" + String.format("%.1f", hiSum / hi);
     }
 
     public float measuredFrameRate() {
@@ -147,6 +222,20 @@ public class OpticalReceiver {
                 return t;
             });
 
+    // Demodulation is deliberately NOT run on the camera executor. The full-payload
+    // fine sweep can take several seconds; in the 23:39 run it blocked onFrame for
+    // ~4 s, which made the frame-gap guard close a perfectly good burst right when
+    // the final fit appeared. A snapshot is handed to this thread and the result is
+    // posted back to the camera thread for all state changes.
+    private final java.util.concurrent.ExecutorService demodExecutor =
+            java.util.concurrent.Executors.newSingleThreadExecutor(r -> {
+                Thread t = new Thread(r, "OpticalDemod");
+                t.setDaemon(true);
+                return t;
+            });
+    private final java.util.concurrent.atomic.AtomicBoolean demodInFlight =
+            new java.util.concurrent.atomic.AtomicBoolean(false);
+
     void onFrame(@NonNull ImageProxy image) {
         try {
             if (!armed) return;
@@ -162,6 +251,22 @@ public class OpticalReceiver {
                 imgHeight = image.getHeight();
             }
             long now = t1 / 1_000_000L;
+
+            // A long camera gap (app backgrounded, USB disconnect, screen off)
+            // leaves a burst window open across wall-clock time. Reset it
+            // silently instead of recording a false NACK when frames resume.
+            // The threshold is 15 s, not 3 s: the full-payload fine sweep is now
+            // on a separate thread, but a slow device can still stall the camera
+            // for a few seconds, and that must not destroy the burst at the exact
+            // moment the final fit is computed.
+            long wallNow = System.currentTimeMillis();
+            if (burstInProgress && lastFrameWallMs > 0
+                    && wallNow - lastFrameWallMs > 15000L) {
+                Utils.log("OpticalReceiver: reset burst after "
+                        + (wallNow - lastFrameWallMs) + "ms frame gap");
+                reset();
+            }
+            lastFrameWallMs = wallNow;
 
             // Track frame rate so a device that cannot oversample the symbol rate
             // is reported rather than silently producing garbage.
@@ -197,19 +302,51 @@ public class OpticalReceiver {
                                 : " - sufficient to demodulate")
                                 + " | analysis " + imgWidth + "x" + imgHeight
                                 + " " + String.format("%.2f", analyzeMs) + "ms of "
-                                + String.format("%.1f", intervalMs) + "ms interval");
+                                + String.format("%.1f", intervalMs) + "ms interval"
+                                + " | luma now=" + String.format("%.1f", level)
+                                + " max=" + String.format("%.1f", lastRoiMax)
+                                + " ambient=" + String.format("%.1f", ambient)
+                                + " burst=" + burstInProgress
+                                + " mode=" + (useMaxSamples ? "max" : "mean")
+                                + " thresh=" + (Float.isNaN(lastDemodThreshold)
+                                        ? "n/a" : String.format("%.1f", lastDemodThreshold))
+                                + " samples=" + sampleCount
+                                + splitStats(lastDemodThreshold));
                     }
                 }
             } else {
                 lastFrameMs = now;
             }
 
+            // While idle the receiver may be armed for minutes before any burst.
+            // Keep the live level available for detection and maintain a sliding
+            // window of recent samples so the buffer never freezes full of stale
+            // pre-burst data (which would make a later flash invisible) and so a
+            // detected burst still has preamble context. Once a burst is in
+            // progress, retain every sample until decode or timeout.
+            if (!burstInProgress && sampleCount >= samples.length) {
+                int drop = samples.length / 4;
+                System.arraycopy(samples, drop, samples, 0, sampleCount - drop);
+                System.arraycopy(maxSamples, drop, maxSamples, 0, sampleCount - drop);
+                System.arraycopy(sampleTimeMs, drop, sampleTimeMs, 0, sampleCount - drop);
+                sampleCount -= drop;
+            }
             if (sampleCount < samples.length) {
                 samples[sampleCount] = level;
+                maxSamples[sampleCount] = lastRoiMax;
                 sampleTimeMs[sampleCount] = now;
                 sampleCount++;
+            } else if (burstInProgress) {
+                // Extreme case: buffer exhausted mid-burst. Keep the newest sample
+                // so the live level/timestamps still advance for deadline logic.
+                System.arraycopy(samples, 1, samples, 0, samples.length - 1);
+                System.arraycopy(maxSamples, 1, maxSamples, 0, samples.length - 1);
+                System.arraycopy(sampleTimeMs, 1, sampleTimeMs, 0, samples.length - 1);
+                samples[samples.length - 1] = level;
+                maxSamples[samples.length - 1] = lastRoiMax;
+                sampleTimeMs[samples.length - 1] = now;
             }
-            detectBurst();
+            detectBurst(level);
         } catch (Throwable t) {
             Utils.logd("OpticalReceiver frame error: " + t);
         } finally {
@@ -217,9 +354,16 @@ public class OpticalReceiver {
         }
     }
 
+    /** Last ROI max luma observed, for burst detection of point-source flashes. */
+    private volatile float lastRoiMax = 0f;
+    /** Reusable row buffer for ROI sampling to avoid per-frame allocation. */
+    private byte[] roiRow = new byte[0];
+
     /**
-     * Mean luma over the centre ROI. The Y plane of YUV_420_888 is full resolution
-     * and is the luminance channel, so no colour conversion is needed.
+     * Mean and max luma over the centre ROI. The Y plane of YUV_420_888 is full
+     * resolution and is the luminance channel, so no colour conversion is needed.
+     * Max is tracked because a distant torch is a small bright spot whose mean
+     * contribution can be diluted below the detection threshold.
      */
     private float meanCentreLuminance(ImageProxy image) {
         ImageProxy.PlaneProxy plane = image.getPlanes()[0];
@@ -235,17 +379,24 @@ public class OpticalReceiver {
 
         double sum = 0;
         int n = 0;
-        byte[] row = new byte[rowStride];
+        int max = 0;
+        if (roiRow.length < rowStride) {
+            roiRow = new byte[rowStride];
+        }
+        byte[] row = roiRow;
         for (int y = y0; y < y0 + roiH; y++) {
             int offset = y * rowStride + x0;
             if (offset + roiW > buffer.limit()) break;
             buffer.position(offset);
             buffer.get(row, 0, roiW);
             for (int x = 0; x < roiW; x++) {
-                sum += (row[x] & 0xFF);
+                int v = row[x] & 0xFF;
+                sum += v;
+                if (v > max) max = v;
                 n++;
             }
         }
+        lastRoiMax = max;
         if (n == 0) return -1f;
         return (float) (sum / n);
     }
@@ -254,46 +405,135 @@ public class OpticalReceiver {
     // Burst detection and demodulation
     // =======================================================================
 
-    private void detectBurst() {
+    /** Tracked ambient of the ROI max luma, for point-source flash detection. */
+    private float ambientMax = Float.NaN;
+    /** Consecutive idle frames that looked bright enough to be a burst start. */
+    private int brightCandidateCount = 0;
+
+    private void detectBurst(float liveLevel) {
+        float liveMax = lastRoiMax;
         if (sampleCount < MIN_BURST_SAMPLES) {
-            updateAmbient();
+            if (Float.isNaN(ambient)) {
+                ambient = liveLevel;
+                ambientMax = liveMax;
+            } else {
+                ambient = 0.99f * ambient + 0.01f * liveLevel;
+                ambientMax = 0.99f * ambientMax + 0.01f * liveMax;
+            }
             return;
         }
 
         if (!burstInProgress) {
-            // Idle: track the ambient as a slow average of the whole sample buffer,
-            // which is just the received energy while nothing is transmitting.
-            float current = samples[sampleCount - 1];
+            // Idle: always decide from the live frame level, never from a possibly
+            // compacted/stale buffer tail, and track ambient as a slow EMA so it
+            // follows gradual lighting changes without chasing a real flash step.
             if (Float.isNaN(ambient)) {
-                ambient = current;
+                ambient = liveLevel;
+                ambientMax = liveMax;
             }
-            // Look for a level clearly above the ambient established so far.
-            if (current > ambient * MIN_SIGNAL_RATIO && current > 8f) {
-                // Estimate the signal level from the run of high samples.
-                signal = estimateSignal();
-                float threshold = ambient + THRESHOLD_FRACTION * (signal - ambient);
-                if (signal > threshold) {
+            boolean meanJump = liveLevel > ambient * MIN_SIGNAL_RATIO && liveLevel > 8f;
+            // A distant/point torch may barely move the ROI mean but will create a
+            // bright spot: detect a strong jump in ROI max as well. Require the max
+            // to be notably above its ambient and reasonably bright in absolute terms.
+            boolean maxJump = !Float.isNaN(ambientMax)
+                    && liveMax > ambientMax + 40f
+                    && liveMax > ambientMax * 1.25f
+                    && liveMax > 80f;
+            // Also accept a clear absolute rise in mean luminance, which covers the
+            // case where the torch floods the ROI but the ratio is diluted by a
+            // bright ambient. Require a meaningful relative rise too to avoid
+            // triggering on small/noisy ambient fluctuations.
+            boolean absJump = liveLevel > ambient + 25f
+                    && liveLevel > ambient * 1.35f
+                    && liveLevel > 30f;
+            boolean candidateBright = meanJump || maxJump || absJump;
+            if (candidateBright) {
+                brightCandidateCount++;
+            } else {
+                brightCandidateCount = 0;
+            }
+            // Require sustained brightness (consecutive frames) before declaring a
+            // burst. A real torch ON symbol lasts a full symbol period (>=300ms),
+            // so multiple frames in a row will be bright; single-frame spikes from
+            // glare/reflections/ambient noise are rejected. The buffer retains
+            // recent history, so demodulation can still locate the true start.
+            int required = maxJump ? 2 : 3;
+            if (brightCandidateCount >= required) {
+                // Seed the signal level from the triggering frame; demodulation
+                // uses the adaptive threshold against it. Using the live level
+                // (not the buffer max, which may include old glare) avoids a stale
+                // high estimate suppressing the threshold logic.
+                signal = Math.max(liveLevel, ambient * MIN_SIGNAL_RATIO);
+                float threshold;
+                // Demodulate whichever observable actually carries the flash. A
+                // distant torch is a small bright spot: it trips maxJump but
+                // barely moves the centre-ROI mean. Using the mean in that case
+                // put every ON symbol below threshold and left only ~45% of the
+                // 4B5B groups valid (score 86/192) even with perfect 300 ms timing.
+                useMaxSamples = maxJump;
+                if (useMaxSamples) {
+                    signalMax = Math.max(liveMax, ambientMax * 1.25f);
+                    threshold = ambientMax + THRESHOLD_FRACTION
+                            * (Math.max(signalMax, liveMax) - ambientMax);
+                } else {
+                    threshold = ambient + THRESHOLD_FRACTION
+                            * (Math.max(signal, liveLevel) - ambient);
+                }
+                if (liveLevel >= threshold || maxJump) {
+                    // The receiver may have been armed for many minutes before the
+                    // transmitter starts. Idle frames still fill the buffer, so by
+                    // the end of a 295 s burst they would push the preamble out of
+                    // even a 16k buffer (observed today: 13,367 idle samples at
+                    // detection, buffer full 2 min into the burst). Keep only a
+                    // short pre-burst tail so the whole preamble and payload fit.
+                    trimBufferToBurstStart();
+                    signal = Math.max(signal, liveLevel);
                     burstInProgress = true;
                     burstOutcomeRecorded = false;
+                    brightCandidateCount = 0;
                     burstStartMs = System.currentTimeMillis();
+                    burstStartMonoMs = sampleTimeMs[sampleCount > 0 ? sampleCount - 1 : 0];
                     Utils.log("OpticalReceiver: burst detected, ambient=" + ambient
                             + " signal=" + signal + " threshold=" + threshold
-                            + " frameRate=" + String.format("%.1f", frameRate) + "fps");
+                            + " frameRate=" + String.format("%.1f", frameRate) + "fps"
+                            + " samples=" + sampleCount
+                            + " luma=" + liveLevel + " max=" + liveMax
+                            + " (meanJump=" + meanJump + " maxJump=" + maxJump
+                            + " absJump=" + absJump + ")");
                     // The pulse just measured how much light survived the path,
                     // which is what turbidity actually does to a link. Feed it back
                     // into the MoE context before demodulating.
                     publishLinkQuality(ambient, signal);
-                    demodulate(threshold);
+                    scheduleDemodulate(threshold);
+                } else {
+                    brightCandidateCount = 0;
+                    ambient = 0.99f * ambient + 0.01f * liveLevel;
+                    ambientMax = 0.99f * ambientMax + 0.01f * liveMax;
                 }
-            } else {
+            } else if (!candidateBright) {
                 // Exponential moving average keeps up with slow ambient drift
                 // without being dragged up by the burst itself.
-                ambient = 0.99f * ambient + 0.01f * current;
+                ambient = 0.99f * ambient + 0.01f * liveLevel;
+                ambientMax = 0.99f * ambientMax + 0.01f * liveMax;
             }
+            // When candidateBright but not yet confirmed, hold ambient steady so
+            // we can compare consistently across the confirmation window.
             return;
         }
 
-        demodulate(ambient + THRESHOLD_FRACTION * (signal - ambient));
+        // While in burst, let the estimated signal track bright frames so the
+        // adaptive threshold reflects the actual flash level seen by this camera.
+        if (liveLevel > signal || Float.isNaN(signal)) {
+            signal = liveLevel;
+        }
+        if (liveMax > signalMax || Float.isNaN(signalMax)) {
+            signalMax = liveMax;
+        }
+        float threshold = useMaxSamples
+                ? ambientMax + THRESHOLD_FRACTION * (signalMax - ambientMax)
+                : ambient + THRESHOLD_FRACTION * (signal - ambient);
+        lastDemodThreshold = threshold;
+        scheduleDemodulate(threshold);
     }
 
     private void updateAmbient() {
@@ -312,20 +552,63 @@ public class OpticalReceiver {
     }
 
     /**
-     * Walk the sample buffer at the symbol rate, find the preamble, then collect
-     * the payload.
+     * Hand a snapshot of the current burst to the demodulation thread.
+     *
+     * <p>The camera executor must stay free to receive frames. Copying up to
+     * ~9000 samples is cheap; the symbol/period sweep is not. Only one sweep is
+     * allowed at a time, and a stale result is discarded if the burst was reset
+     * while it was running.
      */
-    private void demodulate(float threshold) {
+    private void scheduleDemodulate(float threshold) {
+        if (!demodInFlight.compareAndSet(false, true)) return;
+        final int count = sampleCount;
+        final long burstToken = burstStartMonoMs;
+        final float[] snapshot = Arrays.copyOf(
+                useMaxSamples ? maxSamples : samples, count);
+        final long[] times = Arrays.copyOf(sampleTimeMs, count);
+        final float th = threshold;
+        final long started = System.currentTimeMillis();
+
+        demodExecutor.execute(new Runnable() {
+            @Override
+            public void run() {
+                int[] result = null;
+                try {
+                    result = Demodulator.demodulate(snapshot, times, count, th,
+                            Constants.opticalSymbolDurationMs,
+                            FlashTransmitter.PREAMBLE_SYMBOLS, expectedLineBits());
+                } catch (Throwable t) {
+                    Utils.log("OpticalReceiver: demodulation error: " + t);
+                } finally {
+                    demodInFlight.set(false);
+                }
+                final int[] recovered = result;
+                final long elapsed = System.currentTimeMillis() - started;
+                // All receiver state lives on the camera executor.
+                executor.execute(new Runnable() {
+                    @Override
+                    public void run() {
+                        if (!burstInProgress || burstToken != burstStartMonoMs) return;
+                        if (elapsed > 1000L) {
+                            Utils.log("OpticalReceiver: demod sweep took " + elapsed + "ms");
+                        }
+                        finishDemodulate(recovered);
+                    }
+                });
+            }
+        });
+    }
+
+    /**
+     * Apply the result of a demodulation pass. Runs on the camera executor.
+     */
+    private void finishDemodulate(int[] recovered) {
         if (frameRate > 0f && frameRate * Constants.opticalSymbolDurationMs / 1000.0 < 2.0) {
             Utils.log("OpticalReceiver: " + String.format("%.1f", frameRate)
                     + "fps is too low for " + Constants.opticalSymbolDurationMs + "ms symbols; "
                     + String.format("%.1f", frameRate * Constants.opticalSymbolDurationMs / 1000.0)
                     + " samples per symbol");
         }
-        int[] recovered = Demodulator.demodulate(
-                samples, sampleTimeMs, sampleCount, threshold,
-                Constants.opticalSymbolDurationMs,
-                FlashTransmitter.PREAMBLE_SYMBOLS, expectedLineBits());
         if (recovered == null) {
             // Returning null is the normal state for most of a burst: the
             // demodulator is asked on every frame and only succeeds once the
@@ -353,14 +636,57 @@ public class OpticalReceiver {
             long deadline = (long) (FlashTransmitter.PREAMBLE_SYMBOLS
                     + expectedLineBits()
                     + FlashTransmitter.POSTAMBLE_SYMBOLS)
-                    * (long) Constants.opticalSymbolDurationMs + 8000L;
-            if (burstStartMs > 0 && System.currentTimeMillis() - burstStartMs > deadline) {
+                    * (long) Constants.opticalSymbolDurationMs + 20000L;
+            long burstAge = burstStartMs > 0 ? System.currentTimeMillis() - burstStartMs : 0;
+
+            // Confirm the burst quickly. A real 16-symbol preamble lasts 4.8 s,
+            // so within 8 s it must produce a plausible alternating preamble fit.
+            // A single exposure/ambient spike does not, and must not hold the
+            // receiver hostage for the whole 5-minute deadline: in the 22:23 run
+            // a false trigger 100 s before TX made the receiver miss the real
+            // preamble entirely. Reset silently (no NACK) and re-arm.
+            if (burstAge > 8000 && !Demodulator.lastPreambleFitFound) {
+                Utils.log("OpticalReceiver: no preamble within 8s; resetting idle"
+                        + " (starts=" + Demodulator.lastCandidateStartCount
+                        + " score=" + Demodulator.lastFittedScore + ")");
+                reset();
+                return;
+            }
+
+            if (burstStartMs > 0 && burstAge > deadline) {
+                // If the 4B5B grid is good enough, salvage it as erasures rather
+                // than dropping the whole burst. Every invalid group is passed to
+                // the recovery model as a 4096 token; the raw image is still shown
+                // first so an imperfect recovery can never hide the link result.
+                int[] bestEffort = Demodulator.lastBestEffortBytes;
+                boolean[] bestValid = Demodulator.lastByteValid;
+                int groups = Math.max(1, expectedLineBits() / 5);
+                int score = Demodulator.lastFittedScore;
+                if (bestEffort != null && Demodulator.worthSalvaging(score, groups)) {
+                    int invalidBytes = 0;
+                    if (bestValid != null) {
+                        for (boolean ok : bestValid) if (!ok) invalidBytes++;
+                    }
+                    Utils.log("OpticalReceiver: salvaging usable burst at deadline"
+                            + " (score=" + score + "/" + groups
+                            + ", invalidGroups=" + Demodulator.lastBestEffortInvalidGroups
+                            + ", invalidBytes=" + invalidBytes + "/" + bestEffort.length
+                            + ", P=" + String.format("%.2f", Demodulator.lastFittedPeriodMs)
+                            + "ms phase=" + (long) Demodulator.lastFittedPhaseMs
+                            + ", preambleP=" + String.format("%.2f", Demodulator.lastPreamblePeriodMs)
+                            + "ms)");
+                    deliver(bestEffort, bestValid);
+                    return;
+                }
                 recordBurstOutcome(false);
-                Utils.log("OpticalReceiver: burst ran " + (System.currentTimeMillis() - burstStartMs)
+                long bufferSpanMs = sampleCount > 1
+                        ? sampleTimeMs[sampleCount - 1] - sampleTimeMs[0] : 0;
+                Utils.log("OpticalReceiver: burst ran " + burstAge
                         + "ms without decoding (deadline " + deadline + "ms"
+                        + "; buffer=" + bufferSpanMs + "ms/" + sampleCount + " samples"
                         + "; last fit P=" + String.format("%.2f", Demodulator.lastFittedPeriodMs)
                         + "ms phase=" + (long) Demodulator.lastFittedPhaseMs
-                        + " score=" + Demodulator.lastFittedScore + "/" + (expectedLineBits() / 5)
+                        + " score=" + score + "/" + groups
                         + "); closing it");
                 burstInProgress = false;
                 sampleCount = 0;
@@ -440,8 +766,12 @@ public class OpticalReceiver {
     }
 
     /** Payload size implied by the active codebook, so the receiver knows when a
-     * burst is complete without any out-of-band signalling. */
+     * burst is complete without any out-of-band signalling. A link check sends a
+     * short fixed pattern instead of an image, so expect its length when active. */
     int expectedLineBits() {
+        if (Constants.opticalLinkCheck) {
+            return FlashTransmitter.LINK_CHECK_PATTERN.length * 10; // 4B5B
+        }
         int bitsPerToken = Constants.codebookSize.equals("4096") ? 12
                 : Constants.codebookSize.equals("256") ? 8 : 10;
         int tokens = 64;
@@ -462,6 +792,10 @@ public class OpticalReceiver {
     }
 
     private void deliver(int[] bytes) {
+        deliver(bytes, null);
+    }
+
+    private void deliver(int[] bytes, boolean[] byteValid) {
         lastBytes = bytes;
         byte[] payload = new byte[bytes.length];
         for (int i = 0; i < bytes.length; i++) {
@@ -477,11 +811,37 @@ public class OpticalReceiver {
         }
         boolean[] valid = new boolean[tokens.length];
         Arrays.fill(valid, true);
-        Utils.log("OpticalReceiver: recovered " + tokens.length + " tokens: "
-                + Arrays.toString(tokens));
-        recordBurstOutcome(true);
+        int errorCount = 0;
+        if (byteValid != null) {
+            int bitsPerToken = Constants.codebookSize.equals("4096") ? 12
+                    : Constants.codebookSize.equals("256") ? 8 : 10;
+            for (int t = 0; t < tokens.length; t++) {
+                int bitStart = t * bitsPerToken;
+                int bitEnd = bitStart + bitsPerToken;
+                boolean tokOk = true;
+                int firstByte = bitStart / 8;
+                int lastByte = (bitEnd - 1) / 8;
+                for (int b = firstByte; b <= lastByte && b < byteValid.length; b++) {
+                    if (!byteValid[b]) { tokOk = false; break; }
+                }
+                if (!tokOk) {
+                    valid[t] = false;
+                    tokens[t] = Utils.ERASURE_MARKER;
+                    errorCount++;
+                }
+            }
+        }
+        int badBytes = 0;
+        if (byteValid != null) {
+            for (boolean ok : byteValid) if (!ok) badBytes++;
+        }
+        Utils.log("OpticalReceiver: recovered " + tokens.length + " tokens"
+                + (errorCount > 0 ? " (" + errorCount + " erasures)" : "")
+                + " from " + (bytes.length - badBytes) + "/" + bytes.length + " valid bytes"
+                + ": " + Arrays.toString(tokens));
+        recordBurstOutcome(errorCount == 0);
         if (listener != null) {
-            listener.onOpticalTokensReceived(tokens, valid, 0);
+            listener.onOpticalTokensReceived(tokens, valid, errorCount);
         }
         burstInProgress = false;
         sampleCount = 0;

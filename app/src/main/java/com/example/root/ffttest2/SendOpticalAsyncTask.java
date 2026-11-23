@@ -157,15 +157,10 @@ public class SendOpticalAsyncTask extends AsyncTask<Object, Void, Boolean> {
             Constants.sp1 = null;
         }
         Constants.user = Constants.User.Bob;
-        // Hand the channel back to acoustic when the burst succeeded, so the
-        // next transmission alternates. Runs before startMethod so the device
-        // arms its receive side for the medium it is about to use.
-        if (ok) {
-            MainActivity.autoSwitchMedium(Constants.CommMedium.OPTICAL);
-        }
-        // Optical reception is armed by startMethod on the OPTICAL branch, so the
-        // demodulator is bound to the camera again now that this device is the
-        // receiver rather than the transmitter.
-        MainActivity.startMethod(context instanceof Activity ? (Activity) context : MainActivity.av);
+        // The burst finished on optical: record that as the last-used medium and
+        // re-arm whichever receivers the current mode keeps listening on. A
+        // failed burst still leaves the device as a receiver.
+        MainActivity.markTaskFinished(this);
+        MainActivity.onTransmissionComplete(Constants.CommMedium.OPTICAL);
     }
 }

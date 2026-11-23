@@ -118,7 +118,12 @@ public class SensorFusion {
         }
         ContextVector prev = ContextVector.current();
         ContextVector withTurbidity = TurbidityAnalyzer.analyse(frame, prev);
-        float noise = (noiseAnalyzer != null) ? noiseAnalyzer.lastScore() : prev.noiseScore;
+        // The noise analyser is optional: its AudioRecord conflicts with the
+        // acoustic receiver's microphone, so it normally stays off. In that case
+        // use the neutral prior instead of reporting a perfectly quiet channel.
+        float noise = (noiseAnalyzer != null)
+                ? noiseAnalyzer.lastScore()
+                : RouterConfig.UNSAMPLED_NOISE_PRIOR;
         ContextVector merged = new ContextVector(
                 withTurbidity.turbidityScore,
                 noise,
@@ -135,7 +140,9 @@ public class SensorFusion {
     public ContextVector analyseNow(Bitmap frame) {
         ContextVector prev = ContextVector.current();
         ContextVector t = TurbidityAnalyzer.analyse(frame, prev);
-        float noise = (noiseAnalyzer != null) ? noiseAnalyzer.lastScore() : prev.noiseScore;
+        float noise = (noiseAnalyzer != null)
+                ? noiseAnalyzer.lastScore()
+                : RouterConfig.UNSAMPLED_NOISE_PRIOR;
         ContextVector merged = new ContextVector(t.turbidityScore, noise, t.meanLuminance, t.laplacianVariance);
         ContextVector.publish(merged);
         return merged;

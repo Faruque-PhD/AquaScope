@@ -9,7 +9,66 @@ import java.util.Comparator;
 import java.util.LinkedList;
 
 public class FeedbackSignal {
-    public static int[] extractSignalHelper(double[] rec, int start_point, int m_attempt) {
+
+    /**
+     * One decoded acoustic ACK, including the channel quality it reported.
+     *
+     * <p>The ACK is the sender's only measurement of the acoustic path, so it
+     * carries both the expanded usable bins and a 0-100 quality value assembled
+     * from the peak tone SNR and the width of the band that survived. The router
+     * records exactly one of these per transmitted message, not one per
+     * sounding retry.
+     */
+    public static final class AckResult {
+        /** Expanded usable bins, or {@code {-1,-1}} when the ACK was unusable. */
+        public final int[] bins;
+        /** Best raw ACK tone SNR, in the same units as FEEDBACK_SNR_THRESH. */
+        public final double bestSnr;
+        /** Best SNR normalised to 0-100. */
+        public final int normalisedSnr;
+        /** How many feedback tones survived the threshold and adjacency filter. */
+        public final int detectedTones;
+        /** Width of the selected band, in bins. */
+        public final int bandwidthBins;
+        /** Combined SNR + bandwidth score in 0-100, for MoE.recordResult. */
+        public final int channelQuality;
+
+        AckResult(int[] bins, double bestSnr, int normalisedSnr, int detectedTones,
+                  int bandwidthBins, int channelQuality) {
+            this.bins = bins;
+            this.bestSnr = bestSnr;
+            this.normalisedSnr = normalisedSnr;
+            this.detectedTones = detectedTones;
+            this.bandwidthBins = bandwidthBins;
+            this.channelQuality = channelQuality;
+        }
+
+        public boolean isValid() {
+            return bins != null && bins.length >= 1 && bins[0] != -1;
+        }
+    }
+
+    /**
+     * Result of decoding the feedback tones, before they are expanded into the
+     * full usable band. Keeping the peak SNR and tone count alongside the edge
+     * frequencies lets the sender score the acoustic link without decoding the
+     * signal a second time.
+     */
+    public static final class FeedbackParse {
+        public final int[] freqs;
+        public final double bestSnr;
+        public final int detectedTones;
+        public final int normalisedSnr;
+
+        FeedbackParse(int[] freqs, double bestSnr, int detectedTones, int normalisedSnr) {
+            this.freqs = freqs;
+            this.bestSnr = bestSnr;
+            this.detectedTones = detectedTones;
+            this.normalisedSnr = normalisedSnr;
+        }
+    }
+
+    public static AckResult extractSignal(double[] rec, int start_point, int m_attempt) {
         double[] preamble = PreambleGen.preamble_d();
         int end_point = start_point+preamble.length-1;
         Log.e("extract",start_point+","+end_point+","+rec.length);
@@ -17,7 +76,7 @@ public class FeedbackSignal {
             Utils.log("Error extracting preamble from feedback signal");
             FileOperations.writetofile(MainActivity.av, new int[]{-1,-1},
                     Utils.genName(Constants.SignalType.FeedbackFreqs,m_attempt)+".txt");
-            return new int[]{-1,-1};
+            return new AckResult(new int[]{-1,-1}, 0, 0, 0, 0, 0);
         }
         double[] preamble_rx = Utils.segment(rec, start_point, end_point);
 
@@ -32,11 +91,16 @@ public class FeedbackSignal {
             Utils.log("Error extracting feedback from feedback signal");
             FileOperations.writetofile(MainActivity.av, new int[]{-1,-1},
                     Utils.genName(Constants.SignalType.FeedbackFreqs,m_attempt)+".txt");
-            return new int[]{-1,-1};
+            return new AckResult(new int[]{-1,-1}, 0, 0, 0, 0, 0);
         }
         double[] feedback = Utils.segment(rec, rec_start-1, rec_end-1);
 
-        int[] freqs = parse_signal(preamble_rx, feedback);
+        FeedbackParse parse = parse_signal(preamble_rx, feedback);
+        int[] freqs = parse.freqs;
+        // Keep the raw ACK SNR available for diagnostics even when the band
+        // cannot be expanded (for example a malformed edge pair).
+        Constants.acousticSNR = (float) parse.bestSnr;
+
         if (freqs.length == 2 && freqs[0] != -1) {
             FileOperations.writetofile(MainActivity.av, freqs,
                     Utils.genName(Constants.SignalType.FeedbackFreqs,m_attempt)+".txt");
@@ -50,14 +114,34 @@ public class FeedbackSignal {
                     Utils.genName(Constants.SignalType.ExactFeedbackFreqs,m_attempt)+".txt");
 
             int[] bins_all = Utils.freqs2bins(freqs_all);
-
-            return bins_all;
+            int referenceBins = Constants.subcarrier_number_default > 0
+                    ? Constants.subcarrier_number_default
+                    : Math.max(1, bins_all.length);
+            int quality = MoE.channelQuality(parse.bestSnr, Constants.FEEDBACK_SNR_THRESH,
+                    bins_all.length, referenceBins);
+            Utils.log("MoE acoustic ACK: rawSnr="
+                    + String.format(java.util.Locale.US, "%.1f", parse.bestSnr)
+                    + " normalised=" + parse.normalisedSnr
+                    + " tones=" + parse.detectedTones
+                    + " bandwidthBins=" + bins_all.length + "/" + referenceBins
+                    + " quality=" + quality);
+            return new AckResult(bins_all, parse.bestSnr, parse.normalisedSnr,
+                    parse.detectedTones, bins_all.length, quality);
         }
         else {
             FileOperations.writetofile(MainActivity.av, new int[]{-1,-1},
                     Utils.genName(Constants.SignalType.FeedbackFreqs,m_attempt)+".txt");
-            return new int[]{-1, -1};
+            return new AckResult(new int[]{-1, -1}, parse.bestSnr, parse.normalisedSnr,
+                    parse.detectedTones, 0, 0);
         }
+    }
+
+    /**
+     * Backward-compatible wrapper for callers that only need the bins. New code
+     * should use {@link #extractSignal} so the ACK's channel quality is not lost.
+     */
+    public static int[] extractSignalHelper(double[] rec, int start_point, int m_attempt) {
+        return extractSignal(rec, start_point, m_attempt).bins;
     }
 
     public static int[] expand_freqs(int[] freqs) {
@@ -128,7 +212,7 @@ public class FeedbackSignal {
         return txsig;
     }
 
-    public static int[] parse_signal(double[] preamble, double[] feedback) {
+    public static FeedbackParse parse_signal(double[] preamble, double[] feedback) {
         Log.e(LOG,"FeedbackSignal_parse_signal");
 
         double[] preamble_spec = Utils.fftnative_double(preamble, preamble.length);
@@ -138,7 +222,8 @@ public class FeedbackSignal {
         double[] preamble_spec_db = Utils.mag2db(preamble_spec);
         double[] feedback_spec_db = Utils.mag2db(feedback_spec);
 
-        int[] freqs= decodeFeedbackSignal(feedback_spec_db);
+        FeedbackParse parse = decodeFeedbackSignalDetailed(feedback_spec_db);
+        int[] freqs = parse.freqs;
 
         if (freqs.length==2) {
             Utils.log("feedback freqs " + freqs[0] + "," + freqs[freqs.length - 1]);
@@ -173,10 +258,15 @@ public class FeedbackSignal {
             }
         });
 
-        return freqs;
+        return parse;
     }
 
-    public static int[] decodeFeedbackSignal(double[] feedback_spec_db) {
+    /**
+     * Decode the feedback spectrum and keep the measured quality alongside the
+     * selected edges. {@link #decodeFeedbackSignal(double[])} is the thin
+     * frequency-only wrapper retained for the signal-validity check.
+     */
+    public static FeedbackParse decodeFeedbackSignalDetailed(double[] feedback_spec_db) {
 
         LinkedList<Bin> bins = new LinkedList<>();
         double[] smooth_sig = feedback_spec_db;
@@ -236,13 +326,18 @@ public class FeedbackSignal {
             bins.remove(bins.get(i));
         }
 
-        // Publish the ACK's measured quality. The feedback signal is exactly what
-        // the acoustic expert can tell the router about the water column: each
-        // accepted bin carries snr = signal - noise, and how many bins clear the
-        // threshold is how many usable subcarriers the channel offered. Before
-        // this the value was computed and thrown away, so the MoE's acoustic
-        // quality history was always fed 0 and the router was flying blind.
-        reportFeedbackSnr(bins);
+        // The feedback signal is exactly what the acoustic expert can tell the
+        // router about the water column: each accepted bin carries
+        // snr = signal - noise, and how many bins clear the threshold is how many
+        // usable subcarriers the channel offered. Keep both values in the parse
+        // result so the once-per-message feedback record can use them. This
+        // method stays side-effect free because Utils.isLegit() calls it on
+        // every candidate.
+        double best = 0;
+        for (Bin bin : bins) {
+            if (bin != null && bin.snr > best) best = bin.snr;
+        }
+        int normalised = MoE.normaliseSnr(best, Constants.FEEDBACK_SNR_THRESH);
 
         if (bins.size() >= 2) {
             int f1 = bins.get(bins.size() - 1).freq;
@@ -263,58 +358,24 @@ public class FeedbackSignal {
 
             if (s1 >= Constants.FEEDBACK_SNR_THRESH && s2 >= Constants.FEEDBACK_SNR_THRESH) {
                 if (f1 > f2) {
-                    return new int[]{f2, f1};
+                    return new FeedbackParse(new int[]{f2, f1}, best, bins.size(), normalised);
                 }
-                return new int[]{f1, f2};
+                return new FeedbackParse(new int[]{f1, f2}, best, bins.size(), normalised);
             }
         }
         else if (bins.size() == 1) {
-            return new int[]{bins.get(0).freq,bins.get(0).freq};
+            return new FeedbackParse(
+                    new int[]{bins.get(0).freq, bins.get(0).freq},
+                    best, bins.size(), normalised);
         }
-        return new int[]{-1,-1};
+        return new FeedbackParse(new int[]{-1,-1}, best, bins.size(), normalised);
     }
 
     /**
-     * Hand the ACK's measured channel quality to the MoE feedback layer.
-     *
-     * <p>Two things are published: the raw peak SNR, kept verbatim in
-     * {@link Constants#acousticSNR} for diagnostics, and a normalised 0-100 copy
-     * for {@link MoEManager#reportSnr(int)}, which is what the router's scoring
-     * term consumes as lastSnr/100.
-     *
-     * <p>The normalisation maps the detection threshold onto 50, so an SNR at
-     * {@link Constants#FEEDBACK_SNR_THRESH} — the weakest the decoder still
-     * trusts — scores as "adequate" and twice it scores full marks. The raw
-     * figure is not on a 0-100 scale; it is a magnitude difference, so feeding it
-     * straight through would score every healthy link at around 10/100 and make
-     * the acoustic weight meaningless.
-     *
-     * @param bins surviving candidate bins after the adjacency filter; may be empty
+     * Frequency-only wrapper used by the candidate-validity check.
      */
-    private static void reportFeedbackSnr(java.util.LinkedList<Bin> bins) {
-        double best = 0;
-        int usable = 0;
-        if (bins != null) {
-            for (Bin bin : bins) {
-                if (bin == null) continue;
-                usable++;
-                if (bin.snr > best) best = bin.snr;
-            }
-        }
-        Constants.acousticSNR = (float) best;
-        int normalised = (int) Math.round(
-                100.0 * best / (2.0 * Constants.FEEDBACK_SNR_THRESH));
-        normalised = Math.min(100, Math.max(0, normalised));
-        MoEManager.reportSnr(normalised);
-        // The raw bin SNR and the 0-100 the router actually consumes. Without
-        // this the export is invisible: the normalised figure only surfaces
-        // later, in MoE's own feedback line, where it cannot be attributed.
-        Utils.log("acoustic feedback SNR: best=" + best + " usable=" + usable
-                + "/" + (bins == null ? 0 : bins.size())
-                + " -> MoE snr=" + normalised);
-        Utils.log("MoE: acoustic ACK -> rawSnr=" + String.format(java.util.Locale.US, "%.1f", best)
-                + " normalised=" + normalised + " usableBins=" + usable
-                + " threshold=" + Constants.FEEDBACK_SNR_THRESH);
+    public static int[] decodeFeedbackSignal(double[] feedback_spec_db) {
+        return decodeFeedbackSignalDetailed(feedback_spec_db).freqs;
     }
 
     public static Bin search(LinkedList<Bin> bins, int freq) {

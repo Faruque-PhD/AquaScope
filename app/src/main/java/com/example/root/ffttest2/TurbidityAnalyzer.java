@@ -104,8 +104,12 @@ public final class TurbidityAnalyzer {
                 + " meanLum=" + meanLuminance
                 + " turbidity=" + combined);
 
-        recycle(small);
-        if (crop != frame) recycle(crop);
+        // The send path analyses the bitmap it is about to transmit, so never
+        // recycle that source. createScaledBitmap/centreCropToSquare may return
+        // the input itself when the frame is already 64x64, and the old
+        // unconditional recycle would then destroy the image mid-send.
+        if (small != frame) recycle(small);
+        if (crop != frame && crop != small) recycle(crop);
 
         return new ContextVector(combined, prevNoise, meanLuminance, laplacianVariance);
     }

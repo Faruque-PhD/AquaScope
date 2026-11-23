@@ -404,13 +404,17 @@ public static boolean useMLMoE = false;
     // Communication medium selection
     public static CommMedium currentMedium = CommMedium.ACOUSTIC;
     /**
-     * When true a completed transmission flips {@link #currentMedium} to the other
-     * channel, so consecutive sends alternate between acoustic and optical.
+     * When true the {@link MoE} router chooses the medium for every outgoing
+     * message. The radio group then acts as the last-used medium / tie-breaker
+     * rather than a hard veto, because the router needs to be able to probe the
+     * other expert when the two scores are close.
      *
-     * <p>This is deliberately a simple, deterministic stepping stone rather than
-     * the full {@link MoE} router, which is implemented but unwired. Off by
-     * default: nothing changes until the operator turns the MoE toggle on, so the
-     * existing single-medium behaviour stays exactly as it was.
+     * <p>When false the radio group is a hard manual veto and no automatic
+     * routing is performed. Off by default while the two physical pipelines
+     * are being validated by hand: with routing on, the receiver is put into
+     * dual standby and an acoustic timeout silently falls back to optical,
+     * which makes a broken acoustic link look like a working optical one.
+     * The "Use ML MoE" switch can still turn the router on deliberately.
      */
     public static boolean moeEnabled = false;
     // Environment metrics

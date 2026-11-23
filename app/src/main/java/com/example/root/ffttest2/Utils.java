@@ -997,7 +997,7 @@ public class Utils {
 
     public static void log(String s) {
         if (Constants.allowLog) {
-            Log.e(Constants.LOG, s);
+            Log.i(Constants.LOG, s);
             // av is not assigned until onCreate's UI binding has run, and log()
             // is reachable from onCreate (setup, spinner wiring) on the main
             // thread. Reflect that ordering rather than crashing every cold
@@ -3082,6 +3082,45 @@ public class Utils {
      */
     private static final int EXPECTED_TOKEN_COUNT = 64;
 
+    /**
+     * Extra codebook symbol used by the recovery model to mean "token erased".
+     * It is valid transformer input but NOT a valid VQGAN decoder index: the
+     * 4096-entry embedding accepts 0..4095 only.
+     */
+    public static final long ERASURE_MARKER = 4096L;
+
+    /**
+     * Return a copy of the tokens whose values are legal indices for the image
+     * decoder. Erasure markers and any other out-of-range values are replaced
+     * with token 0 before PyTorch sees them; the original array is left intact so
+     * the recovery transformer can still receive the real erasure positions.
+     */
+    public static long[] toDecoderSafeTokens(long[] tokens) {
+        if (tokens == null) {
+            return null;
+        }
+        long maxIndex = 4095L;
+        if ("1024".equals(Constants.codebookSize)) {
+            maxIndex = 1023L;
+        } else if ("256".equals(Constants.codebookSize)) {
+            maxIndex = 255L;
+        }
+        long[] safe = Arrays.copyOf(tokens, tokens.length);
+        int replaced = 0;
+        for (int i = 0; i < safe.length; i++) {
+            if (safe[i] < 0 || safe[i] > maxIndex) {
+                safe[i] = 0L;
+                replaced++;
+            }
+        }
+        if (replaced > 0) {
+            Utils.log("decoder input sanitized: " + replaced + " erased/invalid token(s) replaced"
+                    + " with 0 (valid range 0.." + maxIndex + " for codebook "
+                    + Constants.codebookSize + ")");
+        }
+        return safe;
+    }
+
     public static Bitmap decode_image(long[] results) {
 
         // A missing or failed encode yields an empty array. Building the tensor
@@ -3233,37 +3272,74 @@ public class Utils {
 //        }
 //    }
 
-    public static void decode_image_receiver(long[] results, ImageView mImageView, boolean before) {
+    /**
+     * Ensure the 4096-codebook decoder is loaded. Receivers can get tokens before
+     * startup model loading finishes or after checkpoints were installed post-launch,
+     * so decode paths retry on demand instead of failing silently.
+     */
+    public static synchronized boolean ensureDecoderLoaded() {
+        if (Constants.newDecoder != null) {
+            return true;
+        }
+        if (MainActivity.av == null) {
+            Utils.log("ensureDecoderLoaded: no activity context available");
+            return false;
+        }
+        try {
+            android.content.Context ctx = MainActivity.av.getApplicationContext();
+            Utils.log("Loading codec model myDecode_normal.ptl (on-demand)");
+            Constants.newDecoder = org.pytorch.LiteModuleLoader.load(assetFilePath(ctx, "myDecode_normal.ptl"));
+            if (Constants.newDecoder == null) {
+                Utils.log("ensureDecoderLoaded: decoder load returned null");
+                return false;
+            }
+            return true;
+        } catch (Exception e) {
+            Utils.log("ensureDecoderLoaded: decoder could not be loaded: " + e.getMessage());
+            return false;
+        }
+    }
+
+    public static boolean decode_image_receiver(long[] results, ImageView mImageView, boolean before) {
 
         // Mirror the guard in decode_image: an empty or wrongly sized token array
         // would make Tensor.fromBlob throw "Inconsistent data capacity", which
         // previously killed the process instead of just failing this decode.
         if (results == null || results.length == 0) {
             Utils.log("decode_image_receiver: no tokens to decode");
-            return;
+            return false;
         }
         if (results.length != EXPECTED_TOKEN_COUNT) {
             Utils.log("decode_image_receiver: expected " + EXPECTED_TOKEN_COUNT + " tokens, got "
                     + results.length + "; refusing to build the decode tensor");
-            return;
+            return false;
         }
+
+        // 4096 is the recovery model's erasure marker, but the decoder embedding
+        // has only 0..4095. Replace it here as a last line of defence so even a
+        // caller that forgets to sanitize cannot crash the native embedding.
+        results = toDecoderSafeTokens(results);
 
         // Name the decoder this codebook needs and refuse clearly when it was never
         // loaded, rather than dereferencing null. Only the 4096 path has a live
         // loader; mDecoder1/2/3 and mEmbedding_256 are declared but never assigned,
         // so the 1024 and 256 codebooks cannot decode at all.
+        if ("4096".equals(Constants.codebookSize) || Constants.codebookSize == null) {
+            ensureDecoderLoaded();
+        }
         Module decoder = null;
-        if (Constants.codebookSize.equals("1024")) {
+        if ("1024".equals(Constants.codebookSize)) {
             decoder = Constants.mDecoder1;
-        } else if (Constants.codebookSize.equals("256")) {
+        } else if ("256".equals(Constants.codebookSize)) {
             decoder = Constants.mEmbedding_256;
         } else {
             decoder = Constants.newDecoder;
         }
         if (decoder == null) {
             Utils.log("decode_image_receiver: no decoder loaded for codebook "
-                    + Constants.codebookSize + "; cannot reconstruct the image");
-            return;
+                    + Constants.codebookSize + " (newDecoder=" + Constants.newDecoder
+                    + "); cannot reconstruct the image");
+            return false;
         }
 
         // Beitong0711: decide if we want to use code 1024 or 256
@@ -3329,12 +3405,31 @@ public class Utils {
         }
         Utils.log("Receiver_Latency_Str: " + Constants.Receiver_Latency_Str);
 
-        mImageView.post(new Runnable() {
+        // The decoder forward pass runs on a worker thread, so posting is
+        // required for the actual setImageBitmap. Post onto the view itself when
+        // available; fall back to the activity's UI thread so a missing/stale view
+        // reference does not silently drop the image.
+        final Bitmap bitmapToShow = vqganDecodedBitmap;
+        final ImageView targetView = mImageView;
+        Runnable show = new Runnable() {
             @Override
             public void run() {
-                mImageView.setImageBitmap(vqganDecodedBitmap);
+                if (targetView != null) {
+                    targetView.setImageBitmap(bitmapToShow);
+                } else if (MainActivity.mImageView != null && before) {
+                    MainActivity.mImageView.setImageBitmap(bitmapToShow);
+                } else if (MainActivity.mImageView2 != null && !before) {
+                    MainActivity.mImageView2.setImageBitmap(bitmapToShow);
+                }
             }
-        });
+        };
+        if (MainActivity.av != null) {
+            MainActivity.av.runOnUiThread(show);
+        } else if (targetView != null) {
+            targetView.post(show);
+        } else {
+            Utils.log("decode_image_receiver: no UI target available to display image");
+        }
 
         // save receive image before recover
         if (Constants.allowLog) {
@@ -3345,6 +3440,7 @@ public class Utils {
 
             }
         }
+        return true;
     }
 
 //    public static long[] transformer_recover(long[] embeddings) {
@@ -3452,6 +3548,11 @@ public class Utils {
             Utils.log("transformer_recover: no embeddings to recover");
             return new long[EXPECTED_TOKEN_COUNT];
         }
+        if (embeddings.length != EXPECTED_TOKEN_COUNT) {
+            Utils.log("transformer_recover: expected " + EXPECTED_TOKEN_COUNT
+                    + " tokens, got " + embeddings.length + "; skipping recovery");
+            return embeddings;
+        }
         if (!ensureRecoverLoaded()) {
             // Hand the raw embeddings back rather than crashing; the caller can still
             // report a decode result, and the log line names the missing checkpoint.
@@ -3461,21 +3562,42 @@ public class Utils {
         // receiver t5 transformer recover
         final long startTime_transformer_recover = SystemClock.elapsedRealtime();
         long[] prediction = new long[embeddings.length];
-        if (Constants.codebookSize.equals("4096")) {
+        if ("4096".equals(Constants.codebookSize) || Constants.codebookSize == null) {
 
-            Tensor inputTensor = Tensor.fromBlob(embeddings, new long[]{EXPECTED_TOKEN_COUNT});
+            // The transformer accepts 4096 as its mask/erasure token; clamp only
+            // values that are invalid even for that input vocabulary.
+            long[] transformerInput = Arrays.copyOf(embeddings, embeddings.length);
+            int clamped = 0;
+            for (int i = 0; i < transformerInput.length; i++) {
+                if (transformerInput[i] < 0 || transformerInput[i] > ERASURE_MARKER) {
+                    transformerInput[i] = ERASURE_MARKER;
+                    clamped++;
+                }
+            }
+            if (clamped > 0) {
+                Utils.log("transformer_recover: clamped " + clamped
+                        + " out-of-range token(s) to the erasure marker");
+            }
+
+            Tensor inputTensor = Tensor.fromBlob(transformerInput, new long[]{EXPECTED_TOKEN_COUNT});
             Tensor result = Constants.newTransformer.forward(IValue.from(inputTensor)).toTensor();
 
             prediction = result.getDataAsLongArray();
+            if (prediction == null || prediction.length != EXPECTED_TOKEN_COUNT) {
+                Utils.log("transformer_recover: model returned "
+                        + (prediction == null ? "null" : prediction.length + " tokens")
+                        + "; keeping the received tokens instead");
+                return transformerInput;
+            }
 
             int differenceCount = 0;
             int differenceCount_gt = 0;
-            for (int i = 0; i < embeddings.length; i++) {
-                if (prediction[i] != embeddings[i]) {
+            for (int i = 0; i < transformerInput.length; i++) {
+                if (prediction[i] != transformerInput[i]) {
                     differenceCount++;
                 }
             }
-            Utils.log("before: " + Arrays.toString(embeddings));
+            Utils.log("before: " + Arrays.toString(transformerInput));
             Utils.log("after: " + Arrays.toString(prediction));
             Utils.log("difference after recovery: " + differenceCount);
         } else {

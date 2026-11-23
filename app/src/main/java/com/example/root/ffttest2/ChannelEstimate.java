@@ -6,7 +6,49 @@ import android.util.Log;
 import java.util.Arrays;
 
 public class ChannelEstimate {
+
+    /**
+     * A sounding measurement: the bins the receiver will acknowledge plus the
+     * quality of the preamble that carried them.
+     *
+     * <p>The acoustic expert's SNR comes from the OFDM preamble, not from a
+     * separate sensor. The usable width is how many subcarriers clear the same
+     * threshold that {@link Fre_adaptation#select_fre_bins} applies, so a link
+     * with one strong bin is not scored as equivalent to a full-band channel.
+     */
+    public static final class Quality {
+        /** Selected bin indices, or {@code {-1,-1}} / empty when nothing was usable. */
+        public final int[] selected;
+        public final double bestSnr;
+        public final int normalisedSnr;
+        public final int usableBins;
+        public final int referenceBins;
+        public final int channelQuality;
+
+        Quality(int[] selected, double bestSnr, int normalisedSnr,
+                int usableBins, int referenceBins, int channelQuality) {
+            this.selected = selected;
+            this.bestSnr = bestSnr;
+            this.normalisedSnr = normalisedSnr;
+            this.usableBins = usableBins;
+            this.referenceBins = referenceBins;
+            this.channelQuality = channelQuality;
+        }
+
+        public boolean isValid() {
+            return selected != null && selected.length > 0 && selected[0] != -1;
+        }
+    }
+
+    /**
+     * Frequency-only wrapper retained for existing callers. New code should use
+     * {@link #estimate} so the preamble quality reaches the router.
+     */
     public static int[] extractSignal_withsymbol_helper(Activity av, double[] rec, int start_point, int m_attempt) {
+        return estimate(av, rec, start_point, m_attempt).selected;
+    }
+
+    public static Quality estimate(Activity av, double[] rec, int start_point, int m_attempt) {
         int rx_preamble_start = start_point;
         rx_preamble_start+=240;
 
@@ -14,7 +56,7 @@ public class ChannelEstimate {
 
         if (rx_preamble_end - 1 > rec.length || rx_preamble_start < 0) {
             Utils.log("Error extracting preamble from sounding signal " + rx_preamble_start + "," + rx_preamble_end);
-            return new int[]{};
+            return emptyQuality();
         }
 
         ////////////////////////////////////////////////////////////////////////////////////
@@ -24,7 +66,7 @@ public class ChannelEstimate {
 
         if (rx_sym_end - 1 > rec.length || rx_sym_start < 0) {
             Utils.log("Error extracting preamble from sounding signal");
-            return new int[]{};
+            return emptyQuality();
         }
 
         double[] rx_symbols = Utils.segment(rec, rx_sym_start, rx_sym_end);
@@ -95,7 +137,31 @@ public class ChannelEstimate {
                     Utils.genName(Constants.SignalType.FreqEsts, m_attempt) + ".txt");
         }
 
-        return selected;
+        // Fold the preamble measurement into one value the router can consume.
+        // bestSnr reflects the strongest subcarrier; usableBins/referenceBins
+        // reflects how much of the band survived, so a narrow but strong link is
+        // not scored like a full-band one.
+        double bestSnr = 0;
+        int usableBins = 0;
+        for (double snr : snrs) {
+            if (snr > bestSnr) bestSnr = snr;
+            if (snr >= thresh) usableBins++;
+        }
+        int referenceBins = Math.max(1, snrs.length);
+        int normalised = MoE.normaliseSnr(bestSnr, thresh);
+        int quality = MoE.channelQuality(bestSnr, thresh, usableBins, referenceBins);
+        Utils.log("MoE acoustic preamble: rawSnr="
+                + String.format(java.util.Locale.US, "%.1f", bestSnr)
+                + " normalised=" + normalised
+                + " usableBins=" + usableBins + "/" + referenceBins
+                + " quality=" + quality);
+
+        return new Quality(selected, bestSnr, normalised, usableBins, referenceBins, quality);
+    }
+
+    private static Quality emptyQuality() {
+        int referenceBins = Math.max(1, Constants.subcarrier_number_default);
+        return new Quality(new int[]{}, 0, 0, 0, referenceBins, 0);
     }
 
     public static void plotSNR(Activity av, double[] snr, int speclen) {
