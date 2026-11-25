@@ -45,6 +45,17 @@ public class OpticalReceiver {
     private static final float THRESHOLD_FRACTION = 0.45f;
     /** Ratio of signal to ambient required to call a burst. */
     private static final float MIN_SIGNAL_RATIO = 1.6f;
+    /**
+     * Expected ON fraction of the 4B5B payload: the table has 49 ones in 80 bits
+     * (0.6125), and the alternating preamble / solid postamble leave the whole
+     * frame at ~0.61. A camera observable that is carrying the OOK waveform must
+     * show roughly this duty cycle; one that does not is being mis-sliced.
+     */
+    private static final float EXPECTED_ON_FRACTION = 0.61f;
+    /** Recent frames used to decide which camera observable carries the OOK waveform. */
+    private static final int SOURCE_WINDOW_SAMPLES = 180;
+    /** Minimum samples before the observable choice is trusted. */
+    private static final int MIN_SOURCE_SAMPLES = 24;
     /** Centre ROI as a fraction of the frame, in both dimensions. */
     private static final float ROI_FRACTION = 0.30f;
 
@@ -85,6 +96,11 @@ public class OpticalReceiver {
     private boolean useMaxSamples = false;
     /** Threshold used by the last demodulate call, for the periodic diagnostic log. */
     private volatile float lastDemodThreshold = Float.NaN;
+    /** Measured ON duty of the two observables over the recent source window. */
+    private volatile float lastMeanDuty = Float.NaN;
+    private volatile float lastMaxDuty = Float.NaN;
+    /** Frames seen since this burst was confirmed, for source re-evaluation. */
+    private int burstSampleCount = 0;
 
     /** Set by the host so the recovered image can be displayed. */
     public interface Listener {
@@ -126,6 +142,9 @@ public class OpticalReceiver {
         useMaxSamples = false;
         ambientMax = Float.NaN;
         brightCandidateCount = 0;
+        burstSampleCount = 0;
+        lastMeanDuty = Float.NaN;
+        lastMaxDuty = Float.NaN;
         frameCount = 0;
     }
 
@@ -181,6 +200,125 @@ public class OpticalReceiver {
         }
         return " | split low=" + lo + "@" + String.format("%.1f", loSum / lo)
                 + " high=" + hi + "@" + String.format("%.1f", hiSum / hi);
+    }
+
+    /** Result of a two-cluster split of one camera observable. */
+    private static final class ClusterStats {
+        float threshold = Float.NaN;
+        float lowMean;
+        float highMean;
+        float highFraction;
+        float separation;
+    }
+
+    private static String duty(float value) {
+        return Float.isNaN(value) ? "n/a" : String.format("%.2f", value);
+    }
+
+    /**
+     * Split the most recent frames into dark/bright clusters with Otsu's criterion.
+     *
+     * <p>This is not used as a detector - the burst detector has already fired.
+     * It answers a different question: which of the two things the camera measured
+     * (centre-ROI mean or centre-ROI max) actually contains the torch waveform?
+     * A saturated ROI max from a static glare has almost no split, while a point
+     * flash that misses the centre ROI has a clean split only in the max stream.
+     * The threshold is the midpoint of the two cluster means, which follows the
+     * camera's auto-exposure instead of a single peak seen at burst detection.
+     */
+    private static ClusterStats clusterStats(float[] src, int count) {
+        int n = Math.min(count, SOURCE_WINDOW_SAMPLES);
+        if (n < MIN_SOURCE_SAMPLES) return null;
+
+        float[] window = Arrays.copyOfRange(src, count - n, count);
+        Arrays.sort(window);
+        double[] prefix = new double[n + 1];
+        for (int i = 0; i < n; i++) {
+            prefix[i + 1] = prefix[i] + window[i];
+        }
+        double total = prefix[n];
+
+        int minSide = Math.max(4, n / 12);
+        int bestSplit = -1;
+        double bestBetween = -1;
+        for (int k = minSide; k <= n - minSide; k++) {
+            double wLow = k;
+            double wHigh = n - k;
+            double meanLow = prefix[k] / wLow;
+            double meanHigh = (total - prefix[k]) / wHigh;
+            double delta = meanHigh - meanLow;
+            double between = wLow * wHigh * delta * delta;
+            if (between > bestBetween) {
+                bestBetween = between;
+                bestSplit = k;
+            }
+        }
+        if (bestSplit < 0) return null;
+
+        double lowSum = 0;
+        double highSum = 0;
+        for (int i = 0; i < bestSplit; i++) lowSum += window[i];
+        for (int i = bestSplit; i < n; i++) highSum += window[i];
+
+        ClusterStats stats = new ClusterStats();
+        stats.lowMean = (float) (lowSum / bestSplit);
+        stats.highMean = (float) (highSum / (n - bestSplit));
+        stats.highFraction = (float) (n - bestSplit) / n;
+        stats.separation = Math.abs(stats.highMean - stats.lowMean);
+        // A flat stream (e.g. a permanently saturated ROI max) carries no bits.
+        if (stats.separation < 6f) return null;
+        stats.threshold = (stats.lowMean + stats.highMean) * 0.5f;
+        return stats;
+    }
+
+    /** Higher is better: real contrast whose ON duty matches the 4B5B line code. */
+    private static float sourceScore(ClusterStats stats) {
+        if (stats == null || Float.isNaN(stats.threshold)) return -1f;
+        float dutyError = Math.abs(stats.highFraction - EXPECTED_ON_FRACTION)
+                / EXPECTED_ON_FRACTION;
+        return Math.max(0f, stats.separation * (1f - Math.min(1f, dutyError)));
+    }
+
+    /**
+     * Choose the observable and threshold from the burst itself.
+     *
+     * <p>The 11-25 12:00 run had a healthy 27 fps and an exact 305.5 ms symbol fit,
+     * yet only 18% of frames were above threshold although the transmitted payload
+     * had 61% ON bits. The ROI max was often 255 while the ROI mean stayed near
+     * ambient: the flash was a point source, but `maxJump` had been disabled by an
+     * idle ROI max already sitting at 255, so the receiver demodulated the mean.
+     * Scoring both streams by duty cycle fixes that without depending on whether
+     * burst detection happened to trip on mean or max.
+     */
+    private void refineSourceAndThreshold() {
+        ClusterStats meanStats = clusterStats(samples, sampleCount);
+        ClusterStats maxStats = clusterStats(maxSamples, sampleCount);
+        lastMeanDuty = meanStats != null ? meanStats.highFraction : Float.NaN;
+        lastMaxDuty = maxStats != null ? maxStats.highFraction : Float.NaN;
+
+        float meanScore = sourceScore(meanStats);
+        float maxScore = sourceScore(maxStats);
+        boolean wantMax = useMaxSamples;
+        if (maxScore > meanScore * 1.15f) {
+            wantMax = true;
+        } else if (meanScore > maxScore * 1.15f) {
+            wantMax = false;
+        } else if (maxScore > 0f && meanScore <= 0f) {
+            wantMax = true;
+        } else if (meanScore > 0f && maxScore <= 0f) {
+            wantMax = false;
+        }
+
+        ClusterStats chosen = wantMax ? maxStats : meanStats;
+        if (chosen == null || !(chosen.threshold > 0f)) return;
+
+        if (wantMax != useMaxSamples) {
+            Utils.log("OpticalReceiver: switched to ROI-" + (wantMax ? "max" : "mean")
+                    + " slicing (meanDuty=" + duty(lastMeanDuty)
+                    + " maxDuty=" + duty(lastMaxDuty) + ")");
+        }
+        useMaxSamples = wantMax;
+        lastDemodThreshold = chosen.threshold;
     }
 
     public float measuredFrameRate() {
@@ -311,6 +449,9 @@ public class OpticalReceiver {
                                 + " thresh=" + (Float.isNaN(lastDemodThreshold)
                                         ? "n/a" : String.format("%.1f", lastDemodThreshold))
                                 + " samples=" + sampleCount
+                                + " duty=" + duty(useMaxSamples ? lastMaxDuty : lastMeanDuty)
+                                + " meanDuty=" + duty(lastMeanDuty)
+                                + " maxDuty=" + duty(lastMaxDuty)
                                 + splitStats(lastDemodThreshold));
                     }
                 }
@@ -465,11 +606,11 @@ public class OpticalReceiver {
                 // high estimate suppressing the threshold logic.
                 signal = Math.max(liveLevel, ambient * MIN_SIGNAL_RATIO);
                 float threshold;
-                // Demodulate whichever observable actually carries the flash. A
-                // distant torch is a small bright spot: it trips maxJump but
-                // barely moves the centre-ROI mean. Using the mean in that case
-                // put every ON symbol below threshold and left only ~45% of the
-                // 4B5B groups valid (score 86/192) even with perfect 300 ms timing.
+                // Initial guess only. A distant torch is a small bright spot that
+                // may or may not trip maxJump (an idle saturated ROI max disables
+                // that flag), and a saturated max is not proof that the mean is
+                // carrying the bits either. refineSourceAndThreshold() revisits
+                // this choice from the captured OOK duty cycle on later frames.
                 useMaxSamples = maxJump;
                 if (useMaxSamples) {
                     signalMax = Math.max(liveMax, ambientMax * 1.25f);
@@ -491,6 +632,7 @@ public class OpticalReceiver {
                     burstInProgress = true;
                     burstOutcomeRecorded = false;
                     brightCandidateCount = 0;
+                    burstSampleCount = 0;
                     burstStartMs = System.currentTimeMillis();
                     burstStartMonoMs = sampleTimeMs[sampleCount > 0 ? sampleCount - 1 : 0];
                     Utils.log("OpticalReceiver: burst detected, ambient=" + ambient
@@ -504,6 +646,7 @@ public class OpticalReceiver {
                     // which is what turbidity actually does to a link. Feed it back
                     // into the MoE context before demodulating.
                     publishLinkQuality(ambient, signal);
+                    lastDemodThreshold = threshold;
                     scheduleDemodulate(threshold);
                 } else {
                     brightCandidateCount = 0;
@@ -521,18 +664,31 @@ public class OpticalReceiver {
             return;
         }
 
-        // While in burst, let the estimated signal track bright frames so the
-        // adaptive threshold reflects the actual flash level seen by this camera.
+        burstSampleCount++;
+
+        // Keep the peak estimates as a fallback for the very start of a burst,
+        // before there are enough frames to score the two observables reliably.
         if (liveLevel > signal || Float.isNaN(signal)) {
             signal = liveLevel;
         }
         if (liveMax > signalMax || Float.isNaN(signalMax)) {
             signalMax = liveMax;
         }
-        float threshold = useMaxSamples
-                ? ambientMax + THRESHOLD_FRACTION * (signalMax - ambientMax)
-                : ambient + THRESHOLD_FRACTION * (signal - ambient);
-        lastDemodThreshold = threshold;
+
+        // Do not trust the source chosen by burst detection. An idle ROI max that
+        // is already saturated disables maxJump, and the flash may still be a
+        // point source visible only in the max stream. Decide from the OOK duty
+        // cycle of the captured frames instead.
+        if (burstSampleCount >= MIN_SOURCE_SAMPLES) {
+            refineSourceAndThreshold();
+        }
+        float threshold = lastDemodThreshold;
+        if (Float.isNaN(threshold)) {
+            threshold = useMaxSamples
+                    ? ambientMax + THRESHOLD_FRACTION * (signalMax - ambientMax)
+                    : ambient + THRESHOLD_FRACTION * (signal - ambient);
+            lastDemodThreshold = threshold;
+        }
         scheduleDemodulate(threshold);
     }
 
