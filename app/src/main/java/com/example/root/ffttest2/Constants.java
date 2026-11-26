@@ -243,6 +243,56 @@ public static boolean useMLMoE = false;
 
     public static String codebookSize = "4096"; // default 4096, 256, 1024 and 4096
 
+    /** SharedPreferences key for the last selected codebook. */
+    public static final String PREF_CODEBOOK = "codebook";
+
+    /**
+     * Normalize a requested codebook to one of the three supported values.
+     *
+     * <p>Anything unrecognized (including a null launch extra) falls back to the
+     * 4096 VQGAN that the current encoder/decoder pair was trained for. Callers
+     * must use this rather than comparing strings with {@code ==}: the codebook
+     * can arrive from an Intent, a JSON asset or a Spinner, none of which is
+     * guaranteed to be interned.
+     */
+    public static String normalizeCodebookSize(String requested) {
+        if ("1024".equals(requested) || "256".equals(requested) || "4096".equals(requested)) {
+            return requested;
+        }
+        return "4096";
+    }
+
+    /** Bits per codebook index on the wire, before 4B5B line coding. */
+    public static int bitsPerTokenForCodebook(String requested) {
+        String cb = normalizeCodebookSize(requested);
+        if ("1024".equals(cb)) return 10;
+        if ("256".equals(cb)) return 8;
+        return 12;
+    }
+
+    /**
+     * Apply a codebook choice to every constant that depends on it.
+     *
+     * <p>The acoustic codec reads {@link #EmbeddindBytes} and {@link #maxbits},
+     * while the optical receiver derives its payload length from
+     * {@link #bitsPerTokenForCodebook(String)}. Keeping the update in one place
+     * is what lets the UI Spinner and the {@code --es codebook} launch extra
+     * select the same link without silently disagreeing.
+     */
+    public static void applyCodebookSize(String requested) {
+        codebookSize = normalizeCodebookSize(requested);
+        if ("1024".equals(codebookSize)) {
+            EmbeddindBytes = 80;
+            maxbits = 640;
+        } else if ("256".equals(codebookSize)) {
+            EmbeddindBytes = 64;
+            maxbits = 512;
+        } else {
+            EmbeddindBytes = 96;
+            maxbits = 768;
+        }
+    }
+
     /**
      * OOK symbol period for the optical flash link, in milliseconds. The value a
      * user (or the {@code --ei optical_symbol_ms} launch extra) selects in the
@@ -1024,6 +1074,7 @@ public static boolean useMLMoE = false;
         Constants.sw2.setEnabled(!sw1.isChecked());
         Constants.opticalSymbolDurationMs = Constants.snapSymbolDurationMs(
                 prefs.getInt("optical_symbol_ms", Constants.opticalSymbolDurationMs));
+        Constants.applyCodebookSize(prefs.getString(PREF_CODEBOOK, Constants.codebookSize));
 
 //        if (Constants.user.equals(User.Alice)) {
 //            Constants.gview3.setVisibility(View.GONE);

@@ -107,6 +107,8 @@ public class MainActivity extends AppCompatActivity implements SensorEventListen
     private Sensor gyroscope;
     static Activity av;
     static boolean started=false;
+    /** One-shot adb probe; prevents the normal camera/sensor link from starting. */
+    private static volatile boolean torchProbeMode=false;
     /**
      * True while a SendChirpAsyncTask is running as the acoustic listener. Kept
      * separate from {@link #started}, which is also set for one-shot transmit
@@ -310,22 +312,9 @@ public class MainActivity extends AppCompatActivity implements SensorEventListen
                     Constants.Gap = (int)(Constants.Ns_lora * ((float)Constants.gap_from_spinner)/((float)100));
                 }
 
-                // set up embedding bytes
-                // can be more elegant, e.g., use on change
-                if (Constants.codebookSize == "1024") {
-                    Constants.EmbeddindBytes = 80;
-                    Constants.maxbits = 640;
-                } else if (Constants.codebookSize == "256") {
-                    Constants.EmbeddindBytes = 64;
-                    Constants.maxbits = 512;
-                } else if (Constants.codebookSize == "4096") {
-                    Constants.EmbeddindBytes = 96;
-                    Constants.maxbits = 768;
-                }
-                else{
-                    Constants.EmbeddindBytes = 80;
-                    Constants.maxbits = 640;
-                }
+                // Keep the acoustic framing constants in step with the selected
+                // codebook. applyCodebookSize uses .equals, unlike the old == chain.
+                Constants.applyCodebookSize(Constants.codebookSize);
 
                 // set up sound speed
                 if (Constants.datacollection_env == "air") {
@@ -491,9 +480,9 @@ public class MainActivity extends AppCompatActivity implements SensorEventListen
                         break;
                     case R.id.spinner_cbsize_setting:
                         Utils.logd("spinner_cbsize_setting: " + values[position]);
-                        Constants.codebookSize = values[position];
-
-
+                        Constants.applyCodebookSize(values[position]);
+                        PreferenceManager.getDefaultSharedPreferences(MainActivity.this)
+                                .edit().putString(Constants.PREF_CODEBOOK, Constants.codebookSize).apply();
                         break;
 
                     default:
@@ -591,56 +580,56 @@ public class MainActivity extends AppCompatActivity implements SensorEventListen
 
     private void load_all_image_codec_models() {
         try {
-//            if (Constants.mEncoder1 == null) {
-//                Constants.mEncoder1 = LiteModuleLoader.load(Utils.assetFilePath(getApplicationContext(), "encoder_optimized.ptl"));
-//            }
-//            if (Constants.mEncoder2 == null) {
-//                Constants.mEncoder2 = LiteModuleLoader.load(Utils.assetFilePath(getApplicationContext(), "quant_conv_optimized.ptl"));
-//            }
-//            if (Constants.mEncoder3 == null) {
-//                Constants.mEncoder3 = LiteModuleLoader.load(Utils.assetFilePath(getApplicationContext(), "quantize_optimized.ptl"));
-//            }
-//
-//            // later we can separate encoder and decoder users
-//            if (Constants.mDecoder1 == null) {
-//                Constants.mDecoder1 = LiteModuleLoader.load(Utils.assetFilePath(getApplicationContext(), "embedding_optimized.ptl"));
-//            }
-//            if (Constants.mDecoder2 == null) {
-//                Constants.mDecoder2 = LiteModuleLoader.load(Utils.assetFilePath(getApplicationContext(), "post_quant_conv_optimized.ptl"));
-//            }
-//            if (Constants.mDecoder3 == null) {
-//                Constants.mDecoder3 = LiteModuleLoader.load(Utils.assetFilePath(getApplicationContext(), "decoder.ptl"));
-//            }
-//            if (Constants.mEmbedding_256 == null) { // corresponding to mDecoder1
-//                Constants.mEmbedding_256 = LiteModuleLoader.load(Utils.assetFilePath(getApplicationContext(), "embedding_256_optimized.ptl"));
-//            }
-//
-//            if (Constants.mTransformer == null) {
-//                Constants.mTransformer = LiteModuleLoader.load(Utils.assetFilePath(getApplicationContext(), "transformer_optimized.ptl"));
-//            }
-//
-//            if (Constants.mTransformer_256 == null) {
-//                Constants.mTransformer_256 = LiteModuleLoader.load(Utils.assetFilePath(getApplicationContext(), "transformer_2_optimized.ptl"));
-//            }
-
-            if (Constants.newEncoder == null) {
-                Constants.newEncoder = loadCodecModel("myEncode_optimized.ptl");
+            // Load only the chain the selected codebook actually uses. Loading
+            // every checkpoint at once puts the legacy 244 MB decoder and the new
+            // 481 MB decoder in memory together, which leaves no room for the
+            // receiver's 709 MB recover transformer later on a phone.
+            if ("1024".equals(Constants.codebookSize)
+                    || "256".equals(Constants.codebookSize)) {
+                // Legacy 1024/256 chain. These were declared but never assigned,
+                // which made selecting either codebook fail in encode_image or
+                // with a null dereference in the decoder. Each checkpoint is
+                // loaded independently so one missing file cannot take the
+                // others down.
+                if (Constants.mEncoder1 == null) {
+                    Constants.mEncoder1 = loadCodecModel("encoder_optimized.ptl");
+                }
+                if (Constants.mEncoder2 == null) {
+                    Constants.mEncoder2 = loadCodecModel("quant_conv_optimized.ptl");
+                }
+                if (Constants.mEncoder3 == null) {
+                    Constants.mEncoder3 = loadCodecModel("quantize_optimized.ptl");
+                }
+                if ("1024".equals(Constants.codebookSize) && Constants.mDecoder1 == null) {
+                    Constants.mDecoder1 = loadCodecModel("embedding_optimized.ptl");
+                }
+                if ("256".equals(Constants.codebookSize) && Constants.mEmbedding_256 == null) {
+                    Constants.mEmbedding_256 = loadCodecModel("embedding_256_optimized.ptl");
+                }
+                // Shared tail of the legacy decoder.
+                if (Constants.mDecoder2 == null) {
+                    Constants.mDecoder2 = loadCodecModel("post_quant_conv_optimized.ptl");
+                }
+                if (Constants.mDecoder3 == null) {
+                    Constants.mDecoder3 = loadCodecModel("decoder.ptl");
+                }
+            } else {
+                // The 4096 chain remains the default and is used for the link check.
+                if (Constants.newEncoder == null) {
+                    Constants.newEncoder = loadCodecModel("myEncode_optimized.ptl");
+                }
+                if (Constants.newDecoder == null) {
+                    Constants.newDecoder = loadCodecModel("myDecode_normal.ptl");
+                }
             }
-
-            if (Constants.newDecoder == null) {
-                Constants.newDecoder = loadCodecModel("myDecode_normal.ptl");
-            }
-//
 //            The recover transformer is deliberately NOT loaded here. It is 709 MB
 //            and only the receiver ever touches it (Utils.transformer_recover), so
 //            loading it eagerly made startup allocate encoder + decoder + recover
 //            together. On a 2.5 GB emulator that put the process into a
 //            kill/restart loop before the UI ever settled. Utils.transformer_recover
-//            now loads it on first use via ensureRecoverLoaded().
-//            if (Constants.newTransformer == null) {
-//                Constants.newTransformer = loadCodecModel("myRecover_optimized.ptl");
-//            }
-
+//            now loads it on first use via ensureRecoverLoaded() /
+//            ensureRecoveryModelLoaded(), which also picks the smaller legacy
+//            transformer for 1024/256.
         } catch (Exception e) {
             e.printStackTrace();
         }
@@ -671,7 +660,30 @@ public class MainActivity extends AppCompatActivity implements SensorEventListen
      * True when the generative codec can turn an image into tokens.
      */
     private static boolean isCodecReady() {
+        if ("1024".equals(Constants.codebookSize)) {
+            return Constants.mEncoder1 != null && Constants.mEncoder2 != null
+                    && Constants.mEncoder3 != null && Constants.mDecoder1 != null
+                    && Constants.mDecoder2 != null && Constants.mDecoder3 != null;
+        }
+        if ("256".equals(Constants.codebookSize)) {
+            return Constants.mEncoder1 != null && Constants.mEncoder2 != null
+                    && Constants.mEncoder3 != null && Constants.mEmbedding_256 != null
+                    && Constants.mDecoder2 != null && Constants.mDecoder3 != null;
+        }
         return Constants.newEncoder != null && Constants.newDecoder != null;
+    }
+
+    /** Human-readable list of the checkpoints the current codebook needs. */
+    private static String requiredCodecFiles() {
+        if ("1024".equals(Constants.codebookSize)) {
+            return "encoder_optimized.ptl, quant_conv_optimized.ptl, quantize_optimized.ptl, "
+                    + "embedding_optimized.ptl, post_quant_conv_optimized.ptl, decoder.ptl";
+        }
+        if ("256".equals(Constants.codebookSize)) {
+            return "encoder_optimized.ptl, quant_conv_optimized.ptl, quantize_optimized.ptl, "
+                    + "embedding_256_optimized.ptl, post_quant_conv_optimized.ptl, decoder.ptl";
+        }
+        return "myEncode_optimized.ptl, myDecode_normal.ptl";
     }
 
     /** Show a short actionable message on the UI thread, at most once per repeat. */
@@ -855,6 +867,24 @@ public class MainActivity extends AppCompatActivity implements SensorEventListen
         super.onCreate(savedInstanceState);
         setContentView(R.layout.activity_main);
 
+        // One-shot hardware probe, enabled only from adb. It reports the torch
+        // strength levels and API timing, then finishes before any model loading
+        // or camera binding so it cannot interfere with a normal link run.
+        if (getIntent() != null && getIntent().getBooleanExtra("torch_probe", false)) {
+            torchProbeMode = true;
+            Utils.log("torch_probe launch extra set; running one-shot flashlight probe");
+            TorchDiagnostic.runAsync(this);
+            // Keep the process alive until the probe thread has finished; finish()
+            // alone can let the system reclaim the process before the last log.
+            new android.os.Handler(android.os.Looper.getMainLooper()).postDelayed(
+                    new Runnable() {
+                        @Override
+                        public void run() {
+                            finish();
+                        }
+                    }, 3000);
+        }
+
         // Debug hook: a link check replaces the image payload with a short known
         // pattern so the optical link can be exercised from adb without waiting
         // out a full image burst. Absent by default, so nothing changes unless it
@@ -878,6 +908,22 @@ public class MainActivity extends AppCompatActivity implements SensorEventListen
             int ms = getIntent().getIntExtra("optical_symbol_ms", Constants.opticalSymbolDurationMs);
             Constants.opticalSymbolDurationMs = Constants.snapSymbolDurationMs(ms);
             Utils.log("optical_symbol_ms launch extra: " + ms + " -> " + Constants.opticalSymbolDurationMs);
+        }
+        // Codebook selection. The launch extra wins and is persisted so the
+        // receiver process, which is started separately, sees the same choice.
+        // This must be applied before the codec models load, because 1024/256
+        // use a different encoder/decoder chain from the 4096 path.
+        if (getIntent() != null && getIntent().hasExtra("codebook")) {
+            String requested = getIntent().getStringExtra("codebook");
+            Constants.applyCodebookSize(requested);
+            PreferenceManager.getDefaultSharedPreferences(this)
+                    .edit().putString(Constants.PREF_CODEBOOK, Constants.codebookSize).apply();
+            Utils.log("codebook launch extra: " + requested + " -> " + Constants.codebookSize);
+        } else {
+            String saved = PreferenceManager.getDefaultSharedPreferences(this)
+                    .getString(Constants.PREF_CODEBOOK, Constants.codebookSize);
+            Constants.applyCodebookSize(saved);
+            Utils.log("codebook restored from preferences: " + Constants.codebookSize);
         }
 
         // request permission
@@ -1043,7 +1089,7 @@ public class MainActivity extends AppCompatActivity implements SensorEventListen
         FullScreencall();
 
         Constants.user  = Constants.User.Bob;
-        if (started == false) {
+        if (started == false && !torchProbeMode) {
             Utils.log("start startmethod from onResume");
             startMethod(this);
         }
@@ -1260,8 +1306,9 @@ public class MainActivity extends AppCompatActivity implements SensorEventListen
                 // The receiver may have armed before checkpoints were installed or
                 // before a failed startup load was retried. Retry here so a
                 // correctly placed decoder is usable without force-stopping.
-                if (Constants.newDecoder == null && av instanceof MainActivity) {
-                    Utils.log("Optical decode: decoder not loaded, retrying codec load");
+                if (!isCodecReady() && av instanceof MainActivity) {
+                    Utils.log("Optical decode: codec for " + Constants.codebookSize
+                            + " not loaded, retrying codec load");
                     ((MainActivity) av).load_all_image_codec_models();
                 }
 
@@ -1286,19 +1333,21 @@ public class MainActivity extends AppCompatActivity implements SensorEventListen
                 // already on screen and the log says what was unavailable.
                 boolean recoveredShown = false;
                 try {
-                    if (Utils.ensureRecoverLoaded()) {
+                    if (Utils.ensureRecoveryModelLoaded()) {
                         long[] masked = Arrays.copyOf(embeddings, embeddings.length);
                         int erasures = 0;
+                        long marker = Utils.erasureMarkerForCodebook();
                         if (tokenValid != null) {
                             for (int i = 0; i < masked.length && i < tokenValid.length; i++) {
                                 if (!tokenValid[i]) {
-                                    masked[i] = Utils.ERASURE_MARKER;
+                                    masked[i] = marker;
                                     erasures++;
                                 }
                             }
                         }
                         Utils.log("Optical recovery input: " + erasures + " erased tokens"
-                                + " (4096 marker), raw image " + (rawShown ? "shown" : "not shown"));
+                                + " (" + marker + " marker), raw image "
+                                + (rawShown ? "shown" : "not shown"));
                         long[] prediction = Utils.transformer_recover(masked);
                         int changed = 0;
                         if (prediction != null) {
@@ -1311,7 +1360,8 @@ public class MainActivity extends AppCompatActivity implements SensorEventListen
                         recoveredShown = Utils.decode_image_receiver(prediction, mImageView2, false);
                         Utils.log("Optical: recovered-token decode " + (recoveredShown ? "succeeded" : "failed"));
                     } else {
-                        Utils.log("Optical recovery skipped: recover model unavailable (raw image "
+                        Utils.log("Optical recovery skipped: recover model unavailable for codebook "
+                                + Constants.codebookSize + " (raw image "
                                 + (rawShown ? "shown" : "not shown") + ")");
                     }
                     Utils.log("Receiver_Latency_Str: " + Constants.Receiver_Latency_Str);
@@ -1386,22 +1436,16 @@ public class MainActivity extends AppCompatActivity implements SensorEventListen
             ((MainActivity) av).load_all_image_codec_models();
         }
         if (!isCodecReady()) {
-            Utils.log("startMethod aborted: generative codec not loaded (encoder="
-                    + Constants.newEncoder + ", decoder=" + Constants.newDecoder + ")");
-            // The weights are not shipped in the repo, so spell out the fix rather
-            // than leaving the user with a silent abort.
-            String push = "adb push <dir>/{myEncode_optimized.ptl,myDecode_normal.ptl,"
-                    + "myRecover_optimized.ptl} /data/local/tmp/ && adb shell run-as "
-                    + (av == null ? "com.example.aquascope" : av.getPackageName())
-                    + " cp /data/local/tmp/myEncode_optimized.ptl files/ && adb shell run-as "
-                    + (av == null ? "com.example.aquascope" : av.getPackageName())
-                    + " cp /data/local/tmp/myDecode_normal.ptl files/ && adb shell run-as "
-                    + (av == null ? "com.example.aquascope" : av.getPackageName())
-                    + " cp /data/local/tmp/myRecover_optimized.ptl files/";
-            Utils.log("Codec checkpoints missing. Install them with: " + push);
+            Utils.log("startMethod aborted: codec for codebook " + Constants.codebookSize
+                    + " not loaded (newEncoder=" + Constants.newEncoder
+                    + ", newDecoder=" + Constants.newDecoder
+                    + ", mEncoder1=" + Constants.mEncoder1
+                    + ", mDecoder1=" + Constants.mDecoder1
+                    + ", mEmbedding_256=" + Constants.mEmbedding_256 + ")");
             String pkg = av == null ? "com.example.aquascope" : av.getPackageName();
             String filesDir = av == null ? "app filesDir" : av.getFilesDir().getAbsolutePath();
-            showUserMessage(av, "Need myEncode_optimized.ptl + myDecode_normal.ptl in "
+            Utils.log("Codec checkpoints missing. Need " + requiredCodecFiles() + " in " + filesDir);
+            showUserMessage(av, "Need " + requiredCodecFiles() + " in "
                     + filesDir + " or Android/data/" + pkg
                     + "/files (see logcat); then press Send again.");
             return;
@@ -2566,29 +2610,18 @@ public class MainActivity extends AppCompatActivity implements SensorEventListen
                 android.R.layout.simple_spinner_item, arrayList6);
         arrayAdapter6.setDropDownViewResource(android.R.layout.simple_spinner_dropdown_item);
         Constants.spinnerCB.setAdapter(arrayAdapter6);
-        // set default
-        int defaultPositionSpinnerCB = arrayAdapter6.getPosition("4096");
+        // Start from whatever the launch extra / saved preference selected. A
+        // hard-coded 4096 here used to overwrite --es codebook before Send.
+        int defaultPositionSpinnerCB = arrayAdapter6.getPosition(Constants.codebookSize);
+        if (defaultPositionSpinnerCB < 0) defaultPositionSpinnerCB = arrayAdapter6.getPosition("4096");
         Constants.spinnerCB.setSelection(defaultPositionSpinnerCB);
         Constants.spinnerCB.setOnItemSelectedListener(new AdapterView.OnItemSelectedListener() {
             @Override
             public void onItemSelected(AdapterView<?> parent, View view, int position, long id) {
-                Constants.codebookSize = arrayList6.get(position);
-                Utils.logd("Codebook Size is set to " + Constants.codebookSize);
-
-                // can be more elegant, e.g., use on change
-                if (Constants.codebookSize == "1024") {
-                    Constants.EmbeddindBytes = 80;
-                    Constants.maxbits = 640;
-                } else if (Constants.codebookSize == "256") {
-                    Constants.EmbeddindBytes = 64;
-                    Constants.maxbits = 512;
-                } else if (Constants.codebookSize == "4096") {
-                    Constants.EmbeddindBytes = 96;
-                    Constants.maxbits = 768;
-                } else {
-                    Constants.EmbeddindBytes = 80;
-                    Constants.maxbits = 640;
-                }
+                Constants.applyCodebookSize(arrayList6.get(position));
+                PreferenceManager.getDefaultSharedPreferences(MainActivity.this)
+                        .edit().putString(Constants.PREF_CODEBOOK, Constants.codebookSize).apply();
+                Utils.log("Codebook Size is set to " + Constants.codebookSize);
             }
             @Override
             public void onNothingSelected(AdapterView <?> parent) {

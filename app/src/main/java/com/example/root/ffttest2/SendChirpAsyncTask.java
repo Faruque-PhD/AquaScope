@@ -741,7 +741,7 @@ public class SendChirpAsyncTask extends AsyncTask<Object, Void, Void> {
                         for (int i = 0; i < errorbits.length(); i++) {
                             if (errorbits.charAt(i) == '1') {  // Changed "1" to '1' since it's a char comparison
                                 mask_count = mask_count + 1;
-                                masked_embeddings[i] = 4096;   // Fixed the variable name from masked_embeddisngs to masked_embeddings
+                                masked_embeddings[i] = Utils.erasureMarkerForCodebook();
                             }
                         }
 
@@ -1040,7 +1040,7 @@ public class SendChirpAsyncTask extends AsyncTask<Object, Void, Void> {
                         for (int i = 0; i < errorbits.length(); i++) {
                             if (errorbits.charAt(i) == '1') {  // Changed "1" to '1' since it's a char comparison
                                 mask_count += 1;
-                                masked_embeddings[i] = 4096;   // Fixed the variable name from masked_embeddisngs to masked_embeddings
+                                masked_embeddings[i] = Utils.erasureMarkerForCodebook();
                             }
                         }
 

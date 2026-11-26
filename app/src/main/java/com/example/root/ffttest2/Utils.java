@@ -2983,43 +2983,93 @@ public class Utils {
 //    }
 
     public static long[] encode_image(Bitmap mBitmap) {
-        if (Constants.newEncoder == null) {
+        if (mBitmap == null) {
+            Utils.log("encode_image: no bitmap to encode");
+            return new long[0];
+        }
+
+        boolean legacy = "1024".equals(Constants.codebookSize)
+                || "256".equals(Constants.codebookSize);
+        if (legacy) {
+            if (!ensureLegacyEncoderLoaded()) {
+                Utils.log("encode_image: legacy encoder for " + Constants.codebookSize
+                        + " is not loaded; cannot produce tokens");
+                return new long[0];
+            }
+        } else if (Constants.newEncoder == null) {
             Utils.log("Image encoder model is not loaded (check codec assets)");
             return new long[0];
         }
+
         float[] mu = {0.0f, 0.0f, 0.0f};
         float[] std = {1.0f, 1.0f, 1.0f};
-        final Tensor tempInputTensor = TensorImageUtils.bitmapToFloat32Tensor(mBitmap,
-                mu, std);
+        final Tensor tempInputTensor = TensorImageUtils.bitmapToFloat32Tensor(mBitmap, mu, std);
         final long startTime = SystemClock.elapsedRealtime();
-        // run model
-        Tensor outTensors = Constants.newEncoder.forward(IValue.from(tempInputTensor)).toTensor();
-        long[] results = outTensors.getDataAsLongArray();
+        long[] results;
 
-        Constants.encode_sequence = results;
-
-        // Beitong0711: decide if we want to use code 1024 or 256
-        if (Constants.codebookSize.equals("1024") || Constants.codebookSize.equals("4096")) {
-            Utils.logd("use codebook " + Constants.codebookSize.toString() + " do nothing");
-        } else if (Constants.codebookSize.equals("256")) {
-            Utils.logd("use codebook 256 remapping the sequence");
-            long[] results_256 = new long[results.length];
-            for (int i = 0; i < results.length; i++) {
-                if (Constants.cb_1024_to_256.containsKey((int) results[i])) {
-                    results_256[i] = Constants.cb_1024_to_256.get((int) results[i]);
-                } else {
-                    // Handle the case where the key is not found
-                    Utils.logd("Key " + results[i] + " not found in dataIntKeys.");
-                    results_256[i] = 175; // or some other default value
-                }
+        if (legacy) {
+            // The legacy VQGAN encoder expects [-1, 1]; the 4096 encoder expects
+            // the [0, 1] tensor produced by TensorImageUtils.
+            float[] tempArray = tempInputTensor.getDataAsFloatArray();
+            for (int i = 0; i < tempArray.length; i++) {
+                tempArray[i] = 2.0f * tempArray[i] - 1.0f;
             }
-            Constants.encode_sequence = results_256;
-            results = results_256;
+            Tensor inputTensor = Tensor.fromBlob(tempArray, tempInputTensor.shape());
+            Tensor outTensors = Constants.mEncoder1.forward(IValue.from(inputTensor)).toTensor();
+            outTensors = Constants.mEncoder2.forward(IValue.from(outTensors)).toTensor();
+            outTensors = Constants.mEncoder3.forward(IValue.from(outTensors)).toTensor();
+            results = outTensors.getDataAsLongArray();
         } else {
-            Utils.logd("wrong codebookSize. Still use codebook 1024 do nothing");
+            Tensor outTensors = Constants.newEncoder.forward(IValue.from(tempInputTensor)).toTensor();
+            results = outTensors.getDataAsLongArray();
         }
 
+        if (results == null || results.length == 0) {
+            Utils.log("encode_image: encoder returned no tokens for codebook "
+                    + Constants.codebookSize);
+            return new long[0];
+        }
 
+        // Map the 1024-codebook tokens down to 256 where required. The legacy
+        // encoder already emits 0..1023, so this lookup is complete; the 4096
+        // encoder must never be used for this path, which is why the legacy
+        // chain above is mandatory for 1024/256.
+        if ("256".equals(Constants.codebookSize)) {
+            if (Constants.cb_1024_to_256 == null) {
+                Utils.log("encode_image: 1024->256 remap not loaded");
+                return new long[0];
+            }
+            Utils.logd("use codebook 256 remapping the sequence");
+            long[] results256 = new long[results.length];
+            for (int i = 0; i < results.length; i++) {
+                Integer mapped = Constants.cb_1024_to_256.get((int) results[i]);
+                if (mapped == null) {
+                    Utils.logd("Key " + results[i] + " not found in 1024->256 map; using 175");
+                    mapped = 175;
+                }
+                results256[i] = mapped;
+            }
+            results = results256;
+        }
+
+        // Clamp to the active codebook before packing. Embedding2Bytes masks the
+        // index, but a value above the embedding table would still decode wrong.
+        long max = "1024".equals(Constants.codebookSize) ? 1023L
+                : "256".equals(Constants.codebookSize) ? 255L : 4095L;
+        int clamped = 0;
+        for (int i = 0; i < results.length; i++) {
+            if (results[i] < 0 || results[i] > max) {
+                results[i] = 0L;
+                clamped++;
+            }
+        }
+        if (clamped > 0) {
+            Utils.log("encode_image: clamped " + clamped + " token(s) outside 0.." + max);
+        }
+
+        Utils.log("encode_image: " + results.length + " tokens for codebook "
+                + Constants.codebookSize + " in " + (SystemClock.elapsedRealtime() - startTime) + "ms");
+        Constants.encode_sequence = results;
         return results;
     }
 
@@ -3121,6 +3171,113 @@ public class Utils {
         return safe;
     }
 
+    /** Erasure symbol understood by the recovery model for the active codebook. */
+    public static long erasureMarkerForCodebook() {
+        if ("1024".equals(Constants.codebookSize)) return 1024L;
+        if ("256".equals(Constants.codebookSize)) return 256L;
+        return ERASURE_MARKER;
+    }
+
+    /** Load the legacy 1024-codebook encoder chain if it is not already resident. */
+    private static synchronized boolean ensureLegacyEncoderLoaded() {
+        if (Constants.mEncoder1 != null && Constants.mEncoder2 != null && Constants.mEncoder3 != null) {
+            return true;
+        }
+        if (MainActivity.av == null) {
+            Utils.log("legacy encoder unavailable: no activity context to resolve checkpoints");
+            return false;
+        }
+        try {
+            Context ctx = MainActivity.av.getApplicationContext();
+            if (Constants.mEncoder1 == null) {
+                Constants.mEncoder1 = LiteModuleLoader.load(assetFilePath(ctx, "encoder_optimized.ptl"));
+            }
+            if (Constants.mEncoder2 == null) {
+                Constants.mEncoder2 = LiteModuleLoader.load(assetFilePath(ctx, "quant_conv_optimized.ptl"));
+            }
+            if (Constants.mEncoder3 == null) {
+                Constants.mEncoder3 = LiteModuleLoader.load(assetFilePath(ctx, "quantize_optimized.ptl"));
+            }
+        } catch (Exception e) {
+            Utils.log("legacy encoder failed to load: " + e);
+            return false;
+        }
+        return Constants.mEncoder1 != null && Constants.mEncoder2 != null && Constants.mEncoder3 != null;
+    }
+
+    /** Load whichever decoder the selected codebook needs. */
+    private static synchronized boolean ensureDecoderForCodebook() {
+        String cb = Constants.codebookSize;
+        if ("4096".equals(cb) || cb == null) {
+            return ensureDecoderLoaded();
+        }
+        boolean complete = "1024".equals(cb)
+                ? Constants.mDecoder1 != null && Constants.mDecoder2 != null && Constants.mDecoder3 != null
+                : Constants.mEmbedding_256 != null && Constants.mDecoder2 != null && Constants.mDecoder3 != null;
+        if (complete) return true;
+        if (MainActivity.av == null) {
+            Utils.log("legacy decoder unavailable: no activity context to resolve checkpoints");
+            return false;
+        }
+        try {
+            Context ctx = MainActivity.av.getApplicationContext();
+            if ("1024".equals(cb) && Constants.mDecoder1 == null) {
+                Constants.mDecoder1 = LiteModuleLoader.load(assetFilePath(ctx, "embedding_optimized.ptl"));
+            }
+            if ("256".equals(cb) && Constants.mEmbedding_256 == null) {
+                Constants.mEmbedding_256 = LiteModuleLoader.load(assetFilePath(ctx, "embedding_256_optimized.ptl"));
+            }
+            if (Constants.mDecoder2 == null) {
+                Constants.mDecoder2 = LiteModuleLoader.load(assetFilePath(ctx, "post_quant_conv_optimized.ptl"));
+            }
+            if (Constants.mDecoder3 == null) {
+                Constants.mDecoder3 = LiteModuleLoader.load(assetFilePath(ctx, "decoder.ptl"));
+            }
+        } catch (Exception e) {
+            Utils.log("legacy decoder failed to load: " + e);
+            return false;
+        }
+        return "1024".equals(cb)
+                ? Constants.mDecoder1 != null && Constants.mDecoder2 != null && Constants.mDecoder3 != null
+                : Constants.mEmbedding_256 != null && Constants.mDecoder2 != null && Constants.mDecoder3 != null;
+    }
+
+    /** Load the recovery transformer that matches the selected codebook. */
+    private static synchronized boolean ensureLegacyTransformerLoaded() {
+        boolean is256 = "256".equals(Constants.codebookSize);
+        Module model = is256 ? Constants.mTransformer_256 : Constants.mTransformer;
+        if (model != null) return true;
+        if (MainActivity.av == null) {
+            Utils.log("legacy recover model unavailable: no activity context to resolve checkpoint");
+            return false;
+        }
+        try {
+            Context ctx = MainActivity.av.getApplicationContext();
+            String file = is256 ? "transformer_2_optimized.ptl" : "transformer_optimized.ptl";
+            Utils.log("loading legacy recover model " + file + " for codebook "
+                    + Constants.codebookSize);
+            Module loaded = LiteModuleLoader.load(assetFilePath(ctx, file));
+            if (is256) Constants.mTransformer_256 = loaded;
+            else Constants.mTransformer = loaded;
+        } catch (Exception e) {
+            Utils.log("legacy recover model failed to load: " + e);
+            return false;
+        }
+        return (is256 ? Constants.mTransformer_256 : Constants.mTransformer) != null;
+    }
+
+    /**
+     * Entry point used by the receiver before masking errors. The 4096 model is
+     * huge and is never loaded for a 1024/256 run; the legacy models are small
+     * and have their own vocabulary/mask token.
+     */
+    public static synchronized boolean ensureRecoveryModelLoaded() {
+        if ("1024".equals(Constants.codebookSize) || "256".equals(Constants.codebookSize)) {
+            return ensureLegacyTransformerLoaded();
+        }
+        return ensureRecoverLoaded();
+    }
+
     public static Bitmap decode_image(long[] results) {
 
         // A missing or failed encode yields an empty array. Building the tensor
@@ -3137,42 +3294,28 @@ public class Utils {
             return null;
         }
 
-        // Beitong0711: decide if we want to use code 1024 or 256
-        if (Constants.codebookSize.equals("1024") || Constants.codebookSize.equals("4096")) {
-            Utils.logd("use codebook " + Constants.codebookSize.toString() + " do nothing");
-        } else if (Constants.codebookSize.equals("256")) {
-            Utils.logd("decode use codebook 256 remapping the sequence");
-            long[] results_1024 = new long[results.length];
-            for (int i = 0; i < results.length; i++) {
-                if (Constants.cb_256_to_1024.containsKey((int) results[i])) {
-                    results_1024[i] = Constants.cb_256_to_1024.get((int) results[i]);
-                } else {
-                    // Handle the case where the key is not found
-                    Utils.logd("Key " + results[i] + " not found in dataIntKeys.");
-                    results_1024[i] = 0; // or some other default value
-                }
-            }
-            results = results_1024;
-        } else {
-            Utils.logd("wrong codebookSize. Still use codebook 1024 do nothing to decode");
+        // Erasure markers are legal transformer inputs but not legal embedding
+        // indices. The 256 decoder is a 256-entry embedding, so its tokens must
+        // NOT be remapped to 1024 before this forward pass.
+        results = toDecoderSafeTokens(results);
+        if (!ensureDecoderForCodebook()) {
+            Utils.log("decode_image: decoder for codebook " + Constants.codebookSize
+                    + " is unavailable");
+            return null;
         }
-
 
         Tensor inputTensordecode = Tensor.fromBlob(results, new long[]{EXPECTED_TOKEN_COUNT});
         Tensor outTensorsdecode;
-        if (Constants.codebookSize.equals("1024")) {
+        if ("1024".equals(Constants.codebookSize)) {
             outTensorsdecode = Constants.mDecoder1.forward(IValue.from(inputTensordecode)).toTensor();
             outTensorsdecode = Constants.mDecoder2.forward(IValue.from(outTensorsdecode)).toTensor();
             outTensorsdecode = Constants.mDecoder3.forward(IValue.from(outTensorsdecode)).toTensor();
-        } else if (Constants.codebookSize.equals("256")) {
+        } else if ("256".equals(Constants.codebookSize)) {
             outTensorsdecode = Constants.mEmbedding_256.forward(IValue.from(inputTensordecode)).toTensor();
             outTensorsdecode = Constants.mDecoder2.forward(IValue.from(outTensorsdecode)).toTensor();
             outTensorsdecode = Constants.mDecoder3.forward(IValue.from(outTensorsdecode)).toTensor();
-        } else if (Constants.codebookSize.equals("4096")) {
-            outTensorsdecode = Constants.newDecoder.forward(IValue.from(inputTensordecode)).toTensor();
         } else {
-            Utils.logd("wrong codebookSize. Still use codebook 1024 setting");
-            outTensorsdecode = Constants.mDecoder1.forward(IValue.from(inputTensordecode)).toTensor();
+            outTensorsdecode = Constants.newDecoder.forward(IValue.from(inputTensordecode)).toTensor();
         }
 
         final byte[] rgbData = outTensorsdecode.getDataAsUnsignedByteArray();
@@ -3315,70 +3458,30 @@ public class Utils {
             return false;
         }
 
-        // 4096 is the recovery model's erasure marker, but the decoder embedding
-        // has only 0..4095. Replace it here as a last line of defence so even a
-        // caller that forgets to sanitize cannot crash the native embedding.
+        // Erasure markers are legal transformer inputs but not legal embedding
+        // indices. Sanitize here as a last line of defence, and do NOT remap 256
+        // tokens to 1024: the 256 decoder uses its own 256-entry embedding.
         results = toDecoderSafeTokens(results);
-
-        // Name the decoder this codebook needs and refuse clearly when it was never
-        // loaded, rather than dereferencing null. Only the 4096 path has a live
-        // loader; mDecoder1/2/3 and mEmbedding_256 are declared but never assigned,
-        // so the 1024 and 256 codebooks cannot decode at all.
-        if ("4096".equals(Constants.codebookSize) || Constants.codebookSize == null) {
-            ensureDecoderLoaded();
-        }
-        Module decoder = null;
-        if ("1024".equals(Constants.codebookSize)) {
-            decoder = Constants.mDecoder1;
-        } else if ("256".equals(Constants.codebookSize)) {
-            decoder = Constants.mEmbedding_256;
-        } else {
-            decoder = Constants.newDecoder;
-        }
-        if (decoder == null) {
-            Utils.log("decode_image_receiver: no decoder loaded for codebook "
-                    + Constants.codebookSize + " (newDecoder=" + Constants.newDecoder
-                    + "); cannot reconstruct the image");
+        if (!ensureDecoderForCodebook()) {
+            Utils.log("decode_image_receiver: decoder for codebook " + Constants.codebookSize
+                    + " is unavailable; cannot reconstruct the image");
             return false;
         }
 
-        // Beitong0711: decide if we want to use code 1024 or 256
-        if (Constants.codebookSize.equals("1024") || Constants.codebookSize.equals("4096")) {
-            Utils.logd("use codebook " + Constants.codebookSize.toString() + " do nothing");
-        } else if (Constants.codebookSize.equals("256")) {
-            Utils.logd("decode use codebook 256 remapping the sequence");
-            long[] results_1024 = new long[results.length];
-            for (int i = 0; i < results.length; i++) {
-                if (Constants.cb_256_to_1024.containsKey((int) results[i])) {
-                    results_1024[i] = Constants.cb_256_to_1024.get((int) results[i]);
-                } else {
-                    // Handle the case where the key is not found
-                    Utils.logd("Key " + results[i] + " not found in dataIntKeys.");
-                    results_1024[i] = 0; // or some other default value
-                }
-            }
-            results = results_1024;
-        } else {
-            Utils.logd("wrong codebookSize. Still use codebook 1024 do nothing to decode");
-        }
-
-        // receiver t6 decode image 1 (before recover)
+        // receiver t6 decode image (before / after recover)
         final long startTime_decode_image = SystemClock.elapsedRealtime();
         Tensor inputTensordecode = Tensor.fromBlob(results, new long[]{EXPECTED_TOKEN_COUNT});
         Tensor outTensorsdecode;
-        if (Constants.codebookSize.equals("1024")) {
+        if ("1024".equals(Constants.codebookSize)) {
             outTensorsdecode = Constants.mDecoder1.forward(IValue.from(inputTensordecode)).toTensor();
             outTensorsdecode = Constants.mDecoder2.forward(IValue.from(outTensorsdecode)).toTensor();
             outTensorsdecode = Constants.mDecoder3.forward(IValue.from(outTensorsdecode)).toTensor();
-        } else if (Constants.codebookSize.equals("256")) {
+        } else if ("256".equals(Constants.codebookSize)) {
             outTensorsdecode = Constants.mEmbedding_256.forward(IValue.from(inputTensordecode)).toTensor();
             outTensorsdecode = Constants.mDecoder2.forward(IValue.from(outTensorsdecode)).toTensor();
             outTensorsdecode = Constants.mDecoder3.forward(IValue.from(outTensorsdecode)).toTensor();
-        } else if (Constants.codebookSize.equals("4096")) {
-            outTensorsdecode = Constants.newDecoder.forward(IValue.from(inputTensordecode)).toTensor();
         } else {
-            Utils.logd("wrong codebookSize. Still use codebook 1024 setting");
-            outTensorsdecode = Constants.mDecoder1.forward(IValue.from(inputTensordecode)).toTensor();
+            outTensorsdecode = Constants.newDecoder.forward(IValue.from(inputTensordecode)).toTensor();
         }
 
         final byte[] rgbData = outTensorsdecode.getDataAsUnsignedByteArray();
@@ -3553,7 +3656,10 @@ public class Utils {
                     + " tokens, got " + embeddings.length + "; skipping recovery");
             return embeddings;
         }
-        if (!ensureRecoverLoaded()) {
+        String cb = Constants.codebookSize == null ? "4096" : Constants.codebookSize;
+        // ensureRecoveryModelLoaded picks the matching checkpoint. In particular a
+        // 1024/256 run must never load the 709 MB 4096 recover model.
+        if (!ensureRecoveryModelLoaded()) {
             // Hand the raw embeddings back rather than crashing; the caller can still
             // report a decode result, and the log line names the missing checkpoint.
             return embeddings;
@@ -3561,87 +3667,77 @@ public class Utils {
 
         // receiver t5 transformer recover
         final long startTime_transformer_recover = SystemClock.elapsedRealtime();
-        long[] prediction = new long[embeddings.length];
-        if ("4096".equals(Constants.codebookSize) || Constants.codebookSize == null) {
+        long marker = erasureMarkerForCodebook();
 
-            // The transformer accepts 4096 as its mask/erasure token; clamp only
-            // values that are invalid even for that input vocabulary.
-            long[] transformerInput = Arrays.copyOf(embeddings, embeddings.length);
-            int clamped = 0;
-            for (int i = 0; i < transformerInput.length; i++) {
-                if (transformerInput[i] < 0 || transformerInput[i] > ERASURE_MARKER) {
-                    transformerInput[i] = ERASURE_MARKER;
-                    clamped++;
-                }
-            }
-            if (clamped > 0) {
-                Utils.log("transformer_recover: clamped " + clamped
-                        + " out-of-range token(s) to the erasure marker");
-            }
-
-            Tensor inputTensor = Tensor.fromBlob(transformerInput, new long[]{EXPECTED_TOKEN_COUNT});
-            Tensor result = Constants.newTransformer.forward(IValue.from(inputTensor)).toTensor();
-
-            prediction = result.getDataAsLongArray();
-            if (prediction == null || prediction.length != EXPECTED_TOKEN_COUNT) {
-                Utils.log("transformer_recover: model returned "
-                        + (prediction == null ? "null" : prediction.length + " tokens")
-                        + "; keeping the received tokens instead");
-                return transformerInput;
-            }
-
-            int differenceCount = 0;
-            int differenceCount_gt = 0;
-            for (int i = 0; i < transformerInput.length; i++) {
-                if (prediction[i] != transformerInput[i]) {
-                    differenceCount++;
-                }
-            }
-            Utils.log("before: " + Arrays.toString(transformerInput));
-            Utils.log("after: " + Arrays.toString(prediction));
-            Utils.log("difference after recovery: " + differenceCount);
-        } else {
-
-
-
-
-            Tensor inputTensorTransformer = Tensor.fromBlob(embeddings, new long[]{1, 64});
-            Tensor inputTensorTransformer2 = Tensor.fromBlob(embeddings, new long[]{1, 64});
-
-            Utils.log("shape: " + Arrays.toString(inputTensorTransformer.shape()));
-            final long startTimeTransformer = SystemClock.elapsedRealtime();
-            for (int p = 0; p < Constants.recover_round; p++) {
-                IValue result;
-                if (Constants.codebookSize.equals("256")) {
-                    result = Constants.mTransformer_256.forward(IValue.from(inputTensorTransformer), IValue.from(inputTensorTransformer2));
-                } else if (Constants.codebookSize.equals("1024")) {
-                    result = Constants.mTransformer.forward(IValue.from(inputTensorTransformer), IValue.from(inputTensorTransformer2));
-                } else if (Constants.codebookSize.equals("4096")) {
-                    result = Constants.newTransformer.forward(IValue.from(inputTensorTransformer), IValue.from(inputTensorTransformer2));
-                } else {
-                    result = Constants.mTransformer.forward(IValue.from(inputTensorTransformer), IValue.from(inputTensorTransformer2));
-                }
-                if (result.isTuple()) {
-                    // Get the tuple and extract the tensors
-                    IValue[] outputs = result.toTuple();
-                    Tensor prediction_tensor = outputs[0].toTensor();
-                    Tensor target = outputs[1].toTensor();
-                    prediction = prediction_tensor.getDataAsLongArray();
-                    int differenceCount = 0;
-                    for (int i = 0; i < embeddings.length; i++) {
-                        if (embeddings[i] != prediction[i]) {
-                            differenceCount++;
-                        }
-                    }
-//                    Log.d("tbt", "input: " + Arrays.toString(data));
-                    Utils.log("before: " + Arrays.toString(embeddings));
-                    Utils.log("after: " + Arrays.toString(prediction));
-                    Utils.log("difference after recovery: " + differenceCount);
-                    inputTensorTransformer = Tensor.fromBlob(prediction, new long[]{1, 64});
-                    inputTensorTransformer2 = Tensor.fromBlob(prediction, new long[]{1, 64});
-                }
+        // The transformer vocabulary ends with its codebook-specific erasure token;
+        // clamp only values invalid even for that input vocabulary.
+        long[] transformerInput = Arrays.copyOf(embeddings, embeddings.length);
+        int clamped = 0;
+        for (int i = 0; i < transformerInput.length; i++) {
+            if (transformerInput[i] < 0 || transformerInput[i] > marker) {
+                transformerInput[i] = marker;
+                clamped++;
             }
         }
+        if (clamped > 0) {
+            Utils.log("transformer_recover: clamped " + clamped
+                    + " out-of-range token(s) to the " + marker + " erasure marker");
+        }
+
+        long[] prediction;
+        if ("4096".equals(cb)) {
+            Tensor inputTensor = Tensor.fromBlob(transformerInput, new long[]{EXPECTED_TOKEN_COUNT});
+            Tensor result = Constants.newTransformer.forward(IValue.from(inputTensor)).toTensor();
+            prediction = result.getDataAsLongArray();
+        } else {
+            // The legacy 1024/256 transformers expect two [1,64] inputs and return
+            // a tuple whose first element is the recovered token sequence.
+            Module model = "256".equals(cb) ? Constants.mTransformer_256 : Constants.mTransformer;
+            if (model == null) {
+                Utils.log("transformer_recover: no recover model for codebook " + cb);
+                return transformerInput;
+            }
+            long[] shape = new long[]{1, EXPECTED_TOKEN_COUNT};
+            Tensor inputA = Tensor.fromBlob(transformerInput, shape);
+            Tensor inputB = Tensor.fromBlob(transformerInput, shape);
+            prediction = Arrays.copyOf(transformerInput, transformerInput.length);
+            for (int p = 0; p < Constants.recover_round; p++) {
+                IValue result = model.forward(IValue.from(inputA), IValue.from(inputB));
+                long[] candidate;
+                if (result.isTuple()) {
+                    IValue[] outputs = result.toTuple();
+                    candidate = outputs[0].toTensor().getDataAsLongArray();
+                } else {
+                    candidate = result.toTensor().getDataAsLongArray();
+                }
+                if (candidate == null || candidate.length != EXPECTED_TOKEN_COUNT) {
+                    Utils.log("transformer_recover: legacy model returned "
+                            + (candidate == null ? "null" : candidate.length + " tokens")
+                            + "; keeping the previous tokens");
+                    break;
+                }
+                prediction = candidate;
+                inputA = Tensor.fromBlob(prediction, shape);
+                inputB = Tensor.fromBlob(prediction, shape);
+            }
+        }
+
+        if (prediction == null || prediction.length != EXPECTED_TOKEN_COUNT) {
+            Utils.log("transformer_recover: model returned "
+                    + (prediction == null ? "null" : prediction.length + " tokens")
+                    + "; keeping the received tokens instead");
+            return transformerInput;
+        }
+
+        int differenceCount = 0;
+        for (int i = 0; i < transformerInput.length; i++) {
+            if (prediction[i] != transformerInput[i]) {
+                differenceCount++;
+            }
+        }
+        Utils.log("before: " + Arrays.toString(transformerInput));
+        Utils.log("after: " + Arrays.toString(prediction));
+        Utils.log("difference after recovery: " + differenceCount);
 
         // receiver t5 transformer recover
         final long inferenceTime_transformer_recover = SystemClock.elapsedRealtime() - startTime_transformer_recover;

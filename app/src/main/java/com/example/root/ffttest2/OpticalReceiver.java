@@ -928,8 +928,7 @@ public class OpticalReceiver {
         if (Constants.opticalLinkCheck) {
             return FlashTransmitter.LINK_CHECK_PATTERN.length * 10; // 4B5B
         }
-        int bitsPerToken = Constants.codebookSize.equals("4096") ? 12
-                : Constants.codebookSize.equals("256") ? 8 : 10;
+        int bitsPerToken = Constants.bitsPerTokenForCodebook(Constants.codebookSize);
         int tokens = 64;
         int payloadBits = tokens * bitsPerToken;
         int bytes = (payloadBits + 7) / 8;
@@ -969,8 +968,7 @@ public class OpticalReceiver {
         Arrays.fill(valid, true);
         int errorCount = 0;
         if (byteValid != null) {
-            int bitsPerToken = Constants.codebookSize.equals("4096") ? 12
-                    : Constants.codebookSize.equals("256") ? 8 : 10;
+            int bitsPerToken = Constants.bitsPerTokenForCodebook(Constants.codebookSize);
             for (int t = 0; t < tokens.length; t++) {
                 int bitStart = t * bitsPerToken;
                 int bitEnd = bitStart + bitsPerToken;
@@ -982,7 +980,7 @@ public class OpticalReceiver {
                 }
                 if (!tokOk) {
                     valid[t] = false;
-                    tokens[t] = Utils.ERASURE_MARKER;
+                    tokens[t] = Utils.erasureMarkerForCodebook();
                     errorCount++;
                 }
             }
