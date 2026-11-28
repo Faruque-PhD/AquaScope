@@ -57,10 +57,10 @@ public class UflashReceiver {
 
     /**
      * Fixed on-air prefix: preamble, START and the RLL-encoded LEN field. LEN is
-     * always 980, so these 44 slots are known to both sides. Correlating all of
-     * them (instead of only preamble+START) removes the systematic one-slot
-     * phase bias that made the first LEN nibble decode as 0x74F3 instead of
-     * 0x03D4 on otherwise good captures.
+     * always UflashConfig.PAYLOAD_BITS (768), so these 44 slots are known to
+     * both sides. Correlating all of them (instead of only preamble+START)
+     * removes the systematic one-slot phase bias that made the first LEN nibble
+     * decode incorrectly on otherwise good captures.
      */
     private static final int[] KNOWN_HEADER = buildKnownHeader();
 
@@ -616,13 +616,19 @@ public class UflashReceiver {
 
         // Preamble+START acquisition can be a fraction of a slot early. Once a
         // whole frame is buffered, re-align against the 44 known on-air slots
-        // (preamble, START and RLL(LEN=980)) before spending CPU on Viterbi.
+        // (preamble, START and RLL(LEN=768)) before spending CPU on Viterbi.
         if (maxBits >= UflashConfig.FRAME_SLOTS_7_8) {
             long step = Math.max(10_000L, bp / 32);
             long bestDt = 0L;
             int bestScore = scoreHeader(soft);
-            int[] bestSoft = soft;
-            for (long dt = -2L * bp; dt <= 2L * bp; dt += step) {
+            // Preamble+START correlation can lock several slots away from the real
+            // frame start when camera samples land near slot boundaries. Search a
+            // full slot window against the 44 known header slots. Only the header
+            // is rebuilt per candidate; the complete soft frame is rebuilt once
+            // for the winning phase.
+            final int knownLen = KNOWN_HEADER.length;
+            int[] headerSoft = new int[knownLen];
+            for (long dt = -10L * bp; dt <= 10L * bp; dt += step) {
                 if (dt == 0L) {
                     continue;
                 }
@@ -631,23 +637,26 @@ public class UflashReceiver {
                     continue;
                 }
                 int altMax = (int) Math.min(2500, (lastT - alt) / bp + 1L);
-                if (altMax < maxBits) {
+                if (altMax < UflashConfig.FRAME_SLOTS_7_8) {
                     continue;
                 }
-                int[] altSoft = new int[altMax];
-                for (int k = 0; k < altMax; k++) {
-                    altSoft[k] = slotValue(samples, alt, k, bp, thr, sw);
+                for (int k = 0; k < knownLen; k++) {
+                    headerSoft[k] = slotValue(samples, alt, k, bp, thr, sw);
                 }
-                int sc = scoreHeader(altSoft);
+                int sc = scoreHeader(headerSoft);
                 if (sc > bestScore) {
                     bestScore = sc;
                     bestDt = dt;
-                    bestSoft = altSoft;
                 }
             }
             if (bestDt != 0L) {
                 alignedT += bestDt;
-                soft = bestSoft;
+                int altMax = (int) Math.min(2500, (lastT - alignedT) / bp + 1L);
+                int[] refined = new int[altMax];
+                for (int k = 0; k < altMax; k++) {
+                    refined[k] = slotValue(samples, alignedT, k, bp, thr, sw);
+                }
+                soft = refined;
                 softBuf = soft;
                 Log.d(TAG, "header phase refined by " + (bestDt / 1000) + "us score="
                         + bestScore);

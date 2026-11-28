@@ -3,19 +3,18 @@ package com.example.root.ffttest2;
 /**
  * Constants for the U-Flash style optical transport.
  *
- * These values are deliberately fixed to the configuration that was measured
- * end-to-end in the UFlash modem repo: OOK, 35 ms per on-air slot, 7/8 FEC and
- * a 980-bit framed payload. The AquaScope embedding is padded into that wire
- * format so the proven frame length, preamble lock and CRC phase refinement
- * do not need to be re-validated.
+ * These values use the same OOK/FEC chain as the UFlash modem but carry the
+ * AquaScope embedding directly: 64 tokens x 12 bits = 768 payload bits. With
+ * the 4/7 punctured convolutional code this is 1172 on-air slots, i.e. ~41 s
+ * at 35 ms/slot instead of the earlier 980-bit/1477-slot frame.
  */
 public final class UflashConfig {
     private UflashConfig() {}
 
-    /** On-air payload length used by the UFlash frame codec. */
-    public static final int PAYLOAD_BITS = 980;
+    /** On-air payload length: the full 4096-codebook image embedding. */
+    public static final int PAYLOAD_BITS = 768;
 
-    /** Proven OOK slot duration at 30 fps rolling shutter. */
+    /** Baseline OOK slot duration at 30 fps rolling shutter. */
     public static final long BIT_PERIOD_MS = 35L;
 
     /** Camera2 manual settings used by the successful receiver run. */
@@ -26,6 +25,6 @@ public final class UflashConfig {
     /** Number of VQGAN tokens in an AquaScope embedding. */
     public static final int TOKEN_COUNT = 64;
 
-    /** Full frame length for the 980-bit / 7/8-FEC OOK frame. */
-    public static final int FRAME_SLOTS_7_8 = 1477;
+    /** Full frame length for the 768-bit / 7/8-FEC OOK frame. */
+    public static final int FRAME_SLOTS_7_8 = 1172;
 }

@@ -19,7 +19,13 @@ public class UflashCodecTest {
     }
 
     @Test
-    public void cleanFrameRoundTrips980Bits() {
+    public void embeddingFillsThe768BitPayloadExactly() {
+        assertEquals(UflashConfig.TOKEN_COUNT * 12, UflashConfig.PAYLOAD_BITS);
+        assertEquals(1172, UflashConfig.FRAME_SLOTS_7_8);
+    }
+
+    @Test
+    public void cleanFrameRoundTrips768Bits() {
         int[] payload = UflashPrbs.bits(UflashConfig.PAYLOAD_BITS);
         int[] frame = UflashLink.buildFrame(payload, ConvCodec.RATE_SEVEN_EIGHTHS);
         UflashDecodeResult decoded = UflashLink.parseFrame(frame, ConvCodec.RATE_SEVEN_EIGHTHS);
@@ -35,7 +41,7 @@ public class UflashCodecTest {
                 .encodedLength(UflashConfig.PAYLOAD_BITS);
         int[] soft = new int[frame.length];
         int convStart = UflashFrame.PREAMBLE_BITS + UflashFrame.START_BITS
-                + UflashFrame.LEN_BITS;
+                + Rll4b5b.encode(Crc16.toBits(UflashConfig.PAYLOAD_BITS)).length;
         for (int i = 0; i < frame.length; i++) {
             // Deterministic 1-in-10 empty slots in the FEC body, like a 33 ms
             // camera sampling 35 ms OOK slots. LEN/CRC stay intact so this

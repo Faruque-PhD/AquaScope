@@ -10,11 +10,11 @@ import java.util.Arrays;
 /**
  * Bridge between AquaScope VQGAN tokens and the UFlash-style OOK transport.
  *
- * TX: encode_image -> Embedding2Bytes -> token bits, padded to the UFlash
- * 980-bit payload -> UFlash framing -> 35 ms OOK torch slots.
+ * TX: encode_image -> Embedding2Bytes -> the full 768-bit token embedding
+ * -> UFlash framing -> OOK torch slots.
  *
- * RX: decoded 980 bits -> first token bits -> Bytes2Embedding -> the existing
- * raw/recovered image reconstruction in {@link MainActivity#decodeOpticalTokens}.
+ * RX: decoded 768 bits -> Bytes2Embedding -> the existing raw/recovered image
+ * reconstruction in {@link MainActivity#decodeOpticalTokens}.
  */
 public final class UflashImageLink {
     private static UflashReceiver receiver;
