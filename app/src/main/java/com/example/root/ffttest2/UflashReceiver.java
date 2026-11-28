@@ -1,0 +1,853 @@
+package com.example.root.ffttest2;
+
+import android.annotation.SuppressLint;
+import android.content.Context;
+import android.graphics.ImageFormat;
+import android.hardware.Camera;
+import android.hardware.Sensor;
+import android.hardware.SensorEvent;
+import android.hardware.SensorEventListener;
+import android.hardware.SensorManager;
+import android.hardware.camera2.CameraCaptureSession;
+import android.hardware.camera2.CameraCharacteristics;
+import android.hardware.camera2.CameraDevice;
+import android.hardware.camera2.CameraManager;
+import android.hardware.camera2.CaptureRequest;
+import android.hardware.camera2.CaptureResult;
+import android.hardware.camera2.TotalCaptureResult;
+import android.media.Image;
+import android.media.ImageReader;
+import android.os.Build;
+import android.os.Handler;
+import android.os.HandlerThread;
+import android.util.Log;
+import android.util.Range;
+import android.util.Size;
+
+import java.nio.ByteBuffer;
+import java.util.ArrayDeque;
+import java.util.ArrayList;
+import java.util.Arrays;
+import java.util.Locale;
+
+/**
+ * Camera2 rolling-shutter receiver from the UFlash modem, OOK path only.
+ *
+ * Each YUV frame is reduced to one timestamped observation of the brightest
+ * LED strip. The strip covers many adjacent sensor rows that were read at the
+ * same instant, so treating each row as a separate bit was the old AquaScope
+ * receiver's main failure mode at short slot durations. Preamble correlation
+ * recovers the TX clock phase, and CRC-driven phase refinement repairs the
+ * sub-millisecond timestamp error left by the rolling-shutter model.
+ */
+public class UflashReceiver {
+    public interface LogSink {
+        void log(String message);
+    }
+
+    public interface StatusSink {
+        void status(String text);
+    }
+
+    public interface PayloadListener {
+        void onPayload(int[] bits);
+    }
+
+    private static final String TAG = "UF_RX";
+
+    /**
+     * Fixed on-air prefix: preamble, START and the RLL-encoded LEN field. LEN is
+     * always 980, so these 44 slots are known to both sides. Correlating all of
+     * them (instead of only preamble+START) removes the systematic one-slot
+     * phase bias that made the first LEN nibble decode as 0x74F3 instead of
+     * 0x03D4 on otherwise good captures.
+     */
+    private static final int[] KNOWN_HEADER = buildKnownHeader();
+
+    private final Context context;
+    private final CameraManager cameraManager;
+    private final SensorManager sensorManager;
+    private final LogSink log;
+    private final StatusSink status;
+
+    private HandlerThread cameraThread;
+    private HandlerThread decodeThread;
+    private Handler cameraHandler;
+    private Handler decodeHandler;
+    private CameraDevice device;
+    private CameraCaptureSession session;
+    private ImageReader reader;
+
+    private volatile long skewNs;
+    private volatile long actualExpNs;
+    private volatile double fpsEst;
+    private volatile double threshold = 128.0;
+    private volatile double swing;
+    private volatile double contrast;
+    private volatile int decodedCount;
+    private volatile String lastDecoded = "";
+
+    private long fpsNs = 33_333_333L;
+    private long bitPeriodNs;
+    private int[] puncturing = ConvCodec.RATE_HALF;
+    private PayloadListener payloadListener;
+    private long epochNs = -1L;
+    private int[] softBuf = new int[0];
+    private final ArrayList<RowSample> rowSamples = new ArrayList<RowSample>();
+    private volatile long lockedT = -1L;
+    private volatile int lockedScore;
+    private boolean debugFrameLogged;
+    private double stripRow = -1.0;
+    private volatile boolean decodeBusy;
+    private final ArrayDeque<Integer> lumaWindow = new ArrayDeque<Integer>();
+    private double ambientOffset;
+    private int motionReject;
+
+    private long lastFrameNs;
+    private long lastStatusMs;
+    private long lastDecodeTryMs;
+
+    private final SensorEventListener sensorListener = new SensorEventListener() {
+        @Override
+        public void onSensorChanged(SensorEvent event) {
+            if (event == null || event.sensor == null || event.values == null) {
+                return;
+            }
+            if (event.sensor.getType() == Sensor.TYPE_GYROSCOPE) {
+                double w = Math.abs(event.values[0])
+                        + Math.abs(event.values[1])
+                        + Math.abs(event.values[2]);
+                if (w > 2.5) {
+                    motionReject++;
+                }
+            } else if (event.sensor.getType() == Sensor.TYPE_LIGHT) {
+                double lux = event.values[0];
+                ambientOffset = Math.min(30.0, Math.max(-30.0, (lux - 100.0) / 50.0));
+            }
+        }
+
+        @Override
+        public void onAccuracyChanged(Sensor sensor, int accuracy) {
+            // Unused.
+        }
+    };
+
+    public UflashReceiver(Context context, StatusSink status, LogSink log) {
+        this.context = context;
+        this.cameraManager = (CameraManager) context.getSystemService(Context.CAMERA_SERVICE);
+        this.sensorManager = (SensorManager) context.getSystemService(Context.SENSOR_SERVICE);
+        this.status = status;
+        this.log = log;
+    }
+
+    @SuppressLint("MissingPermission")
+    public void start(String cameraId, long exposureUs, int iso, int fps,
+                      long bitPeriodMs, int[] punct, PayloadListener listener) {
+        stop();
+        puncturing = punct.clone();
+        payloadListener = listener;
+        bitPeriodNs = bitPeriodMs * 1_000_000L;
+        epochNs = -1L;
+        softBuf = new int[0];
+        rowSamples.clear();
+        lumaWindow.clear();
+        lockedT = -1L;
+        lockedScore = 0;
+        debugFrameLogged = false;
+        stripRow = -1.0;
+        lastDecodeTryMs = 0L;
+        motionReject = 0;
+        lastFrameNs = 0L;
+
+        try {
+            CameraCharacteristics c = cameraManager.getCameraCharacteristics(cameraId);
+            android.hardware.camera2.params.StreamConfigurationMap map =
+                    c.get(CameraCharacteristics.SCALER_STREAM_CONFIGURATION_MAP);
+            if (map == null) {
+                log.log("RX: camera has no stream configuration map");
+                return;
+            }
+            fpsNs = (long) (1e9 / fps);
+            Size[] all = map.getOutputSizes(ImageFormat.YUV_420_888);
+            if (all == null || all.length == 0) {
+                log.log("RX: camera has no YUV_420_888 output sizes");
+                return;
+            }
+            Size size = null;
+            int bestDiff = Integer.MAX_VALUE;
+            for (Size s : all) {
+                long minDuration = map.getOutputMinFrameDuration(ImageFormat.YUV_420_888, s);
+                if (minDuration <= 0 || 1e9 / minDuration >= fps - 0.5) {
+                    int diff = (int) Math.abs((long) s.getWidth() * s.getHeight() - 1280L * 720L);
+                    if (diff < bestDiff) {
+                        bestDiff = diff;
+                        size = s;
+                    }
+                }
+            }
+            if (size == null) {
+                for (Size s : all) {
+                    int diff = (int) Math.abs((long) s.getWidth() * s.getHeight() - 1280L * 720L);
+                    if (diff < bestDiff) {
+                        bestDiff = diff;
+                        size = s;
+                    }
+                }
+            }
+
+            android.util.Range<Long> expRange =
+                    c.get(CameraCharacteristics.SENSOR_INFO_EXPOSURE_TIME_RANGE);
+            android.util.Range<Integer> isoRange =
+                    c.get(CameraCharacteristics.SENSOR_INFO_SENSITIVITY_RANGE);
+            long expNs = exposureUs * 1000L;
+            if (expRange != null) {
+                expNs = clamp(expNs, expRange.getLower(), expRange.getUpper());
+            }
+            int isoValue = iso;
+            if (isoRange != null) {
+                isoValue = clamp(isoValue, isoRange.getLower(), isoRange.getUpper());
+            }
+            long frameNs = Math.max(fpsNs, expNs + 100_000L);
+            final long requestExpNs = expNs;
+            final int requestIso = isoValue;
+            Float minFocus = c.get(CameraCharacteristics.LENS_INFO_MINIMUM_FOCUS_DISTANCE);
+            float focusValue = (minFocus != null && minFocus > 0f) ? minFocus : 0f;
+            log.log("RX camera " + cameraId + " " + size.getWidth() + "x" + size.getHeight()
+                    + " fps=" + fps + " exp=" + (expNs / 1000) + "us ISO=" + isoValue
+                    + " bit=" + bitPeriodMs + "ms focus=" + focusValue + "d");
+
+            cameraThread = new HandlerThread("uflashrx");
+            cameraThread.start();
+            cameraHandler = new Handler(cameraThread.getLooper());
+            decodeThread = new HandlerThread("uflashdecode");
+            decodeThread.start();
+            decodeHandler = new Handler(decodeThread.getLooper());
+
+            reader = ImageReader.newInstance(size.getWidth(), size.getHeight(),
+                    ImageFormat.YUV_420_888, 4);
+            reader.setOnImageAvailableListener(new ImageReader.OnImageAvailableListener() {
+                @Override
+                public void onImageAvailable(ImageReader r) {
+                    Image img = r.acquireLatestImage();
+                    if (img == null) {
+                        return;
+                    }
+                    try {
+                        analyze(img);
+                    } catch (Exception e) {
+                        log.log("analyze error: " + e);
+                    } finally {
+                        img.close();
+                    }
+                }
+            }, cameraHandler);
+
+            final CameraCaptureSession.CaptureCallback metaCb =
+                    new CameraCaptureSession.CaptureCallback() {
+                        @Override
+                        public void onCaptureCompleted(CameraCaptureSession s,
+                                                       CaptureRequest request,
+                                                       TotalCaptureResult result) {
+                            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                                Long skew = result.get(CaptureResult.SENSOR_ROLLING_SHUTTER_SKEW);
+                                if (skew != null) {
+                                    skewNs = skew;
+                                }
+                            }
+                            Long exp = result.get(CaptureResult.SENSOR_EXPOSURE_TIME);
+                            if (exp != null) {
+                                actualExpNs = exp;
+                            }
+                        }
+                    };
+
+            cameraManager.openCamera(cameraId, new CameraDevice.StateCallback() {
+                @Override
+                public void onOpened(CameraDevice d) {
+                    device = d;
+                    try {
+                        final CaptureRequest.Builder b = d.createCaptureRequest(
+                                CameraDevice.TEMPLATE_PREVIEW);
+                        b.addTarget(reader.getSurface());
+                        b.set(CaptureRequest.CONTROL_MODE, CaptureRequest.CONTROL_MODE_OFF);
+                        b.set(CaptureRequest.CONTROL_AE_MODE, CaptureRequest.CONTROL_AE_MODE_OFF);
+                        b.set(CaptureRequest.CONTROL_AF_MODE, CaptureRequest.CONTROL_AF_MODE_OFF);
+                        b.set(CaptureRequest.LENS_FOCUS_DISTANCE, focusValue);
+                        b.set(CaptureRequest.SENSOR_EXPOSURE_TIME, requestExpNs);
+                        b.set(CaptureRequest.SENSOR_SENSITIVITY, requestIso);
+                        b.set(CaptureRequest.SENSOR_FRAME_DURATION, frameNs);
+                        b.set(CaptureRequest.NOISE_REDUCTION_MODE,
+                                CaptureRequest.NOISE_REDUCTION_MODE_OFF);
+                        b.set(CaptureRequest.EDGE_MODE, CaptureRequest.EDGE_MODE_OFF);
+                        b.set(CaptureRequest.FLASH_MODE, CaptureRequest.FLASH_MODE_OFF);
+                        d.createCaptureSession(Arrays.asList(reader.getSurface()),
+                                new CameraCaptureSession.StateCallback() {
+                                    @Override
+                                    public void onConfigured(CameraCaptureSession s) {
+                                        session = s;
+                                        try {
+                                            s.setRepeatingRequest(b.build(), metaCb, cameraHandler);
+                                            log.log("RX streaming. Point the TX flash at this camera.");
+                                        } catch (Exception e) {
+                                            log.log("RX start failed: " + e);
+                                        }
+                                    }
+
+                                    @Override
+                                    public void onConfigureFailed(CameraCaptureSession s) {
+                                        log.log("RX configure failed");
+                                    }
+                                }, cameraHandler);
+                    } catch (Exception e) {
+                        log.log("RX camera configuration failed: " + e);
+                    }
+                }
+
+                @Override
+                public void onDisconnected(CameraDevice d) {
+                    log.log("RX disconnected");
+                    d.close();
+                }
+
+                @Override
+                public void onError(CameraDevice d, int error) {
+                    log.log("RX error " + error);
+                    d.close();
+                }
+            }, cameraHandler);
+
+            Sensor gyro = sensorManager.getDefaultSensor(Sensor.TYPE_GYROSCOPE);
+            if (gyro != null) {
+                sensorManager.registerListener(sensorListener, gyro,
+                        SensorManager.SENSOR_DELAY_NORMAL);
+            }
+            Sensor light = sensorManager.getDefaultSensor(Sensor.TYPE_LIGHT);
+            if (light != null) {
+                sensorManager.registerListener(sensorListener, light,
+                        SensorManager.SENSOR_DELAY_NORMAL);
+            }
+        } catch (Exception e) {
+            log.log("RX start failed: " + e);
+        }
+    }
+
+    public void stop() {
+        try {
+            if (session != null) {
+                session.stopRepeating();
+            }
+        } catch (Exception ignored) {
+            // Camera may already be closed.
+        }
+        try {
+            if (session != null) {
+                session.close();
+            }
+        } catch (Exception ignored) {
+            // Camera may already be closed.
+        }
+        try {
+            if (device != null) {
+                device.close();
+            }
+        } catch (Exception ignored) {
+            // Camera may already be closed.
+        }
+        try {
+            if (reader != null) {
+                reader.close();
+            }
+        } catch (Exception ignored) {
+            // Camera may already be closed.
+        }
+        if (cameraThread != null) {
+            cameraThread.quitSafely();
+        }
+        if (decodeThread != null) {
+            decodeThread.quitSafely();
+        }
+        decodeBusy = false;
+        session = null;
+        device = null;
+        reader = null;
+        cameraThread = null;
+        decodeThread = null;
+        cameraHandler = null;
+        decodeHandler = null;
+        try {
+            sensorManager.unregisterListener(sensorListener);
+        } catch (Exception ignored) {
+            // Sensor manager may not have been registered.
+        }
+        payloadListener = null;
+    }
+
+    private void analyze(Image img) {
+        Image.Plane plane = img.getPlanes()[0];
+        analyzeProfile(rowProfile(plane.getBuffer(), plane.getRowStride(),
+                plane.getPixelStride(), img.getWidth(), img.getHeight()),
+                img.getTimestamp(), img.getHeight());
+    }
+
+    private void analyzeProfile(float[] profile, long ts, int height) {
+        if (motionReject > 0) {
+            motionReject--;
+            return;
+        }
+        if (lastFrameNs > 0L) {
+            double dt = (ts - lastFrameNs) / 1e6;
+            if (dt >= 1.0 && dt <= 500.0) {
+                fpsEst = fpsEst * 0.9 + (1000.0 / dt) * 0.1;
+            }
+        }
+        lastFrameNs = ts;
+
+        float lo = profile[0];
+        float hi = profile[0];
+        for (float v : profile) {
+            if (v < lo) {
+                lo = v;
+            }
+            if (v > hi) {
+                hi = v;
+            }
+        }
+        double frameSwing = hi - lo;
+        // Only calibrate from frames that actually contain the LED. Dark-frame
+        // noise must not be amplified into a saturated HIGH decision.
+        if (hi >= 60.0) {
+            threshold = lo + 0.55 * frameSwing + ambientOffset;
+            swing = frameSwing;
+        }
+        contrast = (hi + lo > 0.0) ? frameSwing / (hi + lo) * 100.0 : 0.0;
+
+        double rowNs = (skewNs > 0L) ? (double) skewNs / height : (double) fpsNs / height;
+        if (epochNs < 0L) {
+            epochNs = ts;
+        }
+        long frameStart = ts - epochNs;
+        boolean ledPresent = hi >= 60.0;
+        double centerRow = (stripRow > 0.0) ? stripRow : height * 0.86;
+        double stripLuma = lo;
+        if (ledPresent && frameSwing > 0.0) {
+            double cut = lo + 0.5 * frameSwing;
+            double sum = 0.0;
+            double rowSum = 0.0;
+            int n = 0;
+            for (int r = 0; r < height; r++) {
+                if (profile[r] >= cut) {
+                    sum += profile[r];
+                    rowSum += r;
+                    n++;
+                }
+            }
+            if (n > 0) {
+                centerRow = rowSum / n;
+                stripLuma = sum / n;
+                stripRow = centerRow;
+            }
+        }
+        rowSamples.add(new RowSample(frameStart + (long) (centerRow * rowNs), (int) stripLuma));
+        if (rowSamples.size() > 20_000) {
+            rowSamples.subList(0, rowSamples.size() - 15_000).clear();
+        }
+
+        // Decode off the camera callback: the phase search would otherwise drop
+        // camera frames and create artificial erasures.
+        long now = System.currentTimeMillis();
+        final Handler handler = cameraHandler;
+        if (handler == null) {
+            return;
+        }
+        if (!decodeBusy && now - lastDecodeTryMs >= 1000
+                && swing > 0.0 && rowSamples.size() >= 100) {
+            lastDecodeTryMs = now;
+            decodeBusy = true;
+            final ArrayList<RowSample> snapshot = new ArrayList<RowSample>(rowSamples);
+            final double thr = threshold;
+            final double sw = swing;
+            final long bp = bitPeriodNs;
+            Handler dh = decodeHandler;
+            if (dh != null) {
+                dh.post(new Runnable() {
+                    @Override
+                    public void run() {
+                        try {
+                            tryDecode(snapshot, thr, sw, bp, ts, handler);
+                        } finally {
+                            decodeBusy = false;
+                        }
+                    }
+                });
+            } else {
+                decodeBusy = false;
+            }
+        }
+
+        if (now - lastStatusMs >= 250) {
+            lastStatusMs = now;
+            handler.post(new Runnable() {
+                @Override
+                public void run() {
+                    String tail = lastDecoded.length() > 32
+                            ? lastDecoded.substring(0, 32) + "…" : lastDecoded;
+                    status.status(String.format(Locale.US,
+                            "RX  %.1f fps | thr %.0f | swing %.0f | contrast %.0f%% | soft bits %d | decoded %d\nlast: %s",
+                            fpsEst, threshold, swing, contrast, softBuf.length, decodedCount, tail));
+                }
+            });
+        }
+    }
+
+    private static int softFromLuma(int luma, double thr, double sw) {
+        if (sw <= 0.0) {
+            return 0;
+        }
+        int v = (int) (((luma - thr) / (sw / 2.0)) * 110.0);
+        return clamp(v, -127, 127);
+    }
+
+    /** Observation inside [start, end), or 0 (erasure) when no camera frame covers it. */
+    private int softForSlot(ArrayList<RowSample> samples, long start, long end,
+                            double thr, double sw) {
+        if (samples.isEmpty() || end <= start) {
+            return 0;
+        }
+        int lo = lowerBound(samples, start);
+        if (lo >= samples.size() || samples.get(lo).t >= end) {
+            return 0;
+        }
+        RowSample sample = samples.get(lo);
+        int v = softFromLuma(sample.luma, thr, sw);
+        // A strip drifting across a slot boundary is attenuated instead of hard
+        // decided; RLL/Viterbi handle soft erasures better than a wrong bit.
+        long edge = Math.min(bitPeriodNs / 10, 3_000_000L);
+        long dist = Math.min(sample.t - start, end - sample.t);
+        return (int) (v * dist / (double) edge);
+    }
+
+    private void tryDecode(final ArrayList<RowSample> samples, final double thr,
+                           final double sw, final long bp, long frameTs,
+                           final Handler cameraHandler) {
+        if (sw <= 0.0 || samples.size() < 100) {
+            return;
+        }
+
+        // Initial acquisition uses only preamble+START. Waiting for the full
+        // 44-slot known header here would lock before the frame has arrived:
+        // the receiver has been streaming for tens of seconds, so the search
+        // window is already full and picks the earliest partial match.
+        final int markerBits = UflashFrame.PREAMBLE_BITS + UflashFrame.START_BITS;
+        final long needNs = (long) markerBits * bp;
+        long lastT = samples.get(samples.size() - 1).t;
+        long firstT = samples.get(0).t;
+
+        if (lockedT < 0L) {
+            if (lastT - firstT < needNs + bp) {
+                return;
+            }
+            long coarse = Math.max(500_000L, bp / 4);
+            long fine = Math.max(10_000L, bp / 512);
+            long bestT = firstT;
+            int bestScore = Integer.MIN_VALUE;
+            long t = firstT;
+            while (t + needNs <= lastT) {
+                int sc = scoreAt(samples, t, needNs, thr, sw, bp);
+                if (sc > bestScore) {
+                    bestScore = sc;
+                    bestT = t;
+                }
+                t += coarse;
+            }
+            long refineStart = Math.max(firstT, bestT - coarse);
+            long refineEnd = Math.min(lastT - needNs, bestT + coarse);
+            t = refineStart;
+            while (t <= refineEnd) {
+                int sc = scoreAt(samples, t, needNs, thr, sw, bp);
+                if (sc > bestScore) {
+                    bestScore = sc;
+                    bestT = t;
+                }
+                t += fine;
+            }
+            if (bestScore < 600) {
+                return;
+            }
+            lockedT = bestT;
+            lockedScore = bestScore;
+            Log.d(TAG, "preamble lock t=" + bestT + " score=" + bestScore);
+        }
+
+        final long t0 = lockedT;
+        if (t0 < firstT || t0 > lastT) {
+            lockedT = -1L;
+            lockedScore = 0;
+            return;
+        }
+        if (lastT < t0 + needNs) {
+            return;
+        }
+
+        int maxBits = (int) Math.min(2500, (lastT - t0) / bp + 1L);
+        if (maxBits < 40) {
+            return;
+        }
+        long alignedT = t0;
+        int[] soft = new int[maxBits];
+        for (int k = 0; k < maxBits; k++) {
+            soft[k] = slotValue(samples, alignedT, k, bp, thr, sw);
+        }
+        softBuf = soft;
+        int erasures = 0;
+        for (int s : soft) {
+            if (s == 0) {
+                erasures++;
+            }
+        }
+        Log.d(TAG, "tryDecode span=" + ((lastT - firstT) / 1_000_000) + "ms lockAt="
+                + ((t0 - firstT) / 1_000_000) + "ms maxBits=" + maxBits
+                + " erasures=" + erasures);
+
+        int convLen = new ConvCodec(puncturing).encodedLength(UflashConfig.PAYLOAD_BITS);
+        int bodyLen = UflashFrame.LEN_BITS + convLen + UflashFrame.CRC_BITS;
+        int lineLen = ((bodyLen + 3) / 4) * 5;
+        int knownStart = UflashFrame.PREAMBLE_BITS;
+        int knownStop = knownStart + UflashFrame.START_BITS + lineLen;
+
+        // Preamble+START acquisition can be a fraction of a slot early. Once a
+        // whole frame is buffered, re-align against the 44 known on-air slots
+        // (preamble, START and RLL(LEN=980)) before spending CPU on Viterbi.
+        if (maxBits >= UflashConfig.FRAME_SLOTS_7_8) {
+            long step = Math.max(10_000L, bp / 32);
+            long bestDt = 0L;
+            int bestScore = scoreHeader(soft);
+            int[] bestSoft = soft;
+            for (long dt = -2L * bp; dt <= 2L * bp; dt += step) {
+                if (dt == 0L) {
+                    continue;
+                }
+                long alt = alignedT + dt;
+                if (alt < firstT || lastT < alt + needNs) {
+                    continue;
+                }
+                int altMax = (int) Math.min(2500, (lastT - alt) / bp + 1L);
+                if (altMax < maxBits) {
+                    continue;
+                }
+                int[] altSoft = new int[altMax];
+                for (int k = 0; k < altMax; k++) {
+                    altSoft[k] = slotValue(samples, alt, k, bp, thr, sw);
+                }
+                int sc = scoreHeader(altSoft);
+                if (sc > bestScore) {
+                    bestScore = sc;
+                    bestDt = dt;
+                    bestSoft = altSoft;
+                }
+            }
+            if (bestDt != 0L) {
+                alignedT += bestDt;
+                soft = bestSoft;
+                softBuf = soft;
+                Log.d(TAG, "header phase refined by " + (bestDt / 1000) + "us score="
+                        + bestScore);
+            }
+        }
+
+        UflashDecodeResult parsed = UflashLink.parseFrameSoft(
+                soft, puncturing, UflashConfig.PAYLOAD_BITS, knownStart, knownStop);
+        if (parsed == null && maxBits >= UflashConfig.FRAME_SLOTS_7_8) {
+            long step = Math.max(50_000L, bp / 64);
+            for (int mag = 1; mag <= 128; mag++) {
+                boolean done = false;
+                int[] signs = ((mag % 2) == 0) ? new int[] {1, -1} : new int[] {-1, 1};
+                for (int sign : signs) {
+                    long alt = alignedT + sign * mag * step;
+                    if (alt < firstT || alt > lastT || lastT < alt + needNs) {
+                        continue;
+                    }
+                    int altMax = (int) Math.min(2500, (lastT - alt) / bp + 1L);
+                    if (altMax < 40) {
+                        continue;
+                    }
+                    int[] altSoft = new int[altMax];
+                    for (int k = 0; k < altMax; k++) {
+                        altSoft[k] = slotValue(samples, alt, k, bp, thr, sw);
+                    }
+                    UflashDecodeResult altParsed = UflashLink.parseFrameSoft(
+                            altSoft, puncturing, UflashConfig.PAYLOAD_BITS, knownStart, knownStop);
+                    if (altParsed != null) {
+                        parsed = altParsed;
+                        softBuf = altSoft;
+                        Log.d(TAG, "phase refined by " + (sign * mag * step / 1000) + "us");
+                        done = true;
+                        break;
+                    }
+                }
+                if (done) {
+                    break;
+                }
+            }
+        }
+
+        if (parsed != null) {
+            final int[] payload = parsed.payload;
+            decodedCount++;
+            StringBuilder sb = new StringBuilder();
+            for (int b : payload) {
+                sb.append(b);
+            }
+            lastDecoded = sb.toString();
+            final PayloadListener listener = payloadListener;
+            if (listener != null) {
+                listener.onPayload(payload);
+            }
+            final int score = lockedScore;
+            cameraHandler.post(new Runnable() {
+                @Override
+                public void run() {
+                    rowSamples.clear();
+                    softBuf = new int[0];
+                    epochNs = frameTs;
+                    lockedT = -1L;
+                    lockedScore = 0;
+                }
+            });
+            log.log("RX decoded frame #" + decodedCount + " (" + payload.length
+                    + " bits, lock=" + score + ")");
+        } else {
+            Log.d(TAG, "parse fail: " + UflashLink.lastFailure);
+            if (!debugFrameLogged && maxBits >= UflashConfig.FRAME_SLOTS_7_8) {
+                debugFrameLogged = true;
+                StringBuilder bits = new StringBuilder();
+                for (int i = 0; i < Math.min(maxBits, UflashConfig.FRAME_SLOTS_7_8); i++) {
+                    bits.append(soft[i] > 0 ? '1' : (soft[i] < 0 ? '0' : '?'));
+                }
+                Log.d(TAG, "hardBits=" + bits);
+            }
+        }
+    }
+
+    private int slotValue(ArrayList<RowSample> samples, long t0, int k,
+                          long bp, double thr, double sw) {
+        long start = t0 + k * bp;
+        return softForSlot(samples, start, start + bp, thr, sw);
+    }
+
+    private int scoreAt(ArrayList<RowSample> samples, long t0, long needNs,
+                        double thr, double sw, long bp) {
+        int i = lowerBound(samples, t0);
+        long stop = t0 + needNs;
+        int score = 0;
+        while (i < samples.size() && samples.get(i).t < stop) {
+            RowSample sample = samples.get(i);
+            long dt = sample.t - t0;
+            int expected;
+            if (dt < 0L) {
+                expected = 0;
+            } else {
+                int k = (int) (dt / bp);
+                if (k < UflashFrame.PREAMBLE_BITS) {
+                    expected = (k % 2 == 0) ? 1 : -1;
+                } else if (k < UflashFrame.PREAMBLE_BITS + UflashFrame.START_BITS) {
+                    expected = 1;
+                } else {
+                    expected = 0;
+                }
+            }
+            score += expected * softFromLuma(sample.luma, thr, sw);
+            i++;
+        }
+        return score;
+    }
+
+    /** Correlate a soft slot array against the fixed 44-slot on-air header. */
+    private static int scoreHeader(int[] soft) {
+        int score = 0;
+        int n = Math.min(KNOWN_HEADER.length, soft.length);
+        for (int k = 0; k < n; k++) {
+            score += (KNOWN_HEADER[k] == 1) ? soft[k] : -soft[k];
+        }
+        return score;
+    }
+
+    private static int lowerBound(ArrayList<RowSample> samples, long t) {
+        int lo = 0;
+        int hi = samples.size();
+        while (lo < hi) {
+            int mid = (lo + hi) >>> 1;
+            if (samples.get(mid).t < t) {
+                lo = mid + 1;
+            } else {
+                hi = mid;
+            }
+        }
+        return lo;
+    }
+
+    /** Mean luma per sensor row over the brightest column band (LED ROI). */
+    private static float[] rowProfile(ByteBuffer buf, int rowStride, int pixelStride,
+                                      int width, int height) {
+        long[] colSum = new long[width];
+        for (int r = 0; r < height; r += 4) {
+            int base = r * rowStride;
+            for (int x = 0; x < width; x++) {
+                colSum[x] += (buf.get(base + x * pixelStride) & 0xFF);
+            }
+        }
+        int win = Math.max(16, width / 8);
+        long cur = 0L;
+        for (int x = 0; x < win && x < width; x++) {
+            cur += colSum[x];
+        }
+        long best = cur;
+        int bestX = 0;
+        for (int x = 1; x <= width - win; x++) {
+            cur += colSum[x + win - 1] - colSum[x - 1];
+            if (cur > best) {
+                best = cur;
+                bestX = x;
+            }
+        }
+        float[] out = new float[height];
+        for (int y = 0; y < height; y++) {
+            int base = y * rowStride + bestX * pixelStride;
+            int sum = 0;
+            for (int x = 0; x < win; x++) {
+                sum += buf.get(base + x * pixelStride) & 0xFF;
+            }
+            out[y] = (float) sum / win;
+        }
+        return out;
+    }
+
+    private static final class RowSample {
+        final long t;
+        final int luma;
+
+        RowSample(long t, int luma) {
+            this.t = t;
+            this.luma = luma;
+        }
+    }
+
+    private static int[] buildKnownHeader() {
+        int[] lenRll = Rll4b5b.encode(Crc16.toBits(UflashConfig.PAYLOAD_BITS));
+        int[] header = new int[UflashFrame.PREAMBLE_BITS + UflashFrame.START_BITS + lenRll.length];
+        int o = 0;
+        System.arraycopy(UflashFrame.PREAMBLE, 0, header, o, UflashFrame.PREAMBLE.length);
+        o += UflashFrame.PREAMBLE.length;
+        System.arraycopy(UflashFrame.START, 0, header, o, UflashFrame.START.length);
+        o += UflashFrame.START.length;
+        System.arraycopy(lenRll, 0, header, o, lenRll.length);
+        return header;
+    }
+
+    private static long clamp(long value, long lo, long hi) {
+        return Math.max(lo, Math.min(hi, value));
+    }
+
+    private static int clamp(int value, int lo, int hi) {
+        return Math.max(lo, Math.min(hi, value));
+    }
+}

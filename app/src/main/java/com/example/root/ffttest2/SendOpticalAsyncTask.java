@@ -54,13 +54,20 @@ public class SendOpticalAsyncTask extends AsyncTask<Object, Void, Boolean> {
             if (!cameraReleased) {
                 Utils.log("Optical send: could not release the camera, torch may fail");
             }
+            if (Constants.uflashOptical) {
+                // A sender never keeps the rolling-shutter receiver open; both
+                // need the same camera device.
+                UflashImageLink.stopReceiver();
+            }
 
             // A link check carries a short known pattern rather than an image, so
             // the physical link can be validated in ~19s instead of waiting out a
             // ~5 minute image burst. Everything around it is identical: the same
             // camera handover, the same preamble, the same 4B5B framing.
             if (Constants.opticalLinkCheck) {
-                boolean ok = FlashTransmitter.transmitLinkCheck(context);
+                boolean ok = Constants.uflashOptical
+                        ? UflashImageLink.sendLinkCheck(context)
+                        : FlashTransmitter.transmitLinkCheck(context);
                 if (ok) {
                     Utils.log("Optical link check completed; expect "
                             + FlashTransmitter.LINK_CHECK_PATTERN.length + " bytes back on the receiver");
@@ -108,7 +115,9 @@ public class SendOpticalAsyncTask extends AsyncTask<Object, Void, Boolean> {
             }
             Utils.log("Optical send embedding: " + java.util.Arrays.toString(toSend));
 
-            boolean ok = OpticalTransceiver.send(context, toSend);
+            boolean ok = Constants.uflashOptical
+                    ? UflashImageLink.sendTokens(context, toSend)
+                    : OpticalTransceiver.send(context, toSend);
             if (ok) {
                 Utils.log("Optical transmission completed successfully");
             } else {

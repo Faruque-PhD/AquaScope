@@ -879,6 +879,30 @@ public class MainActivity extends AppCompatActivity implements SensorEventListen
             Constants.opticalSymbolDurationMs = Constants.snapSymbolDurationMs(ms);
             Utils.log("optical_symbol_ms launch extra: " + ms + " -> " + Constants.opticalSymbolDurationMs);
         }
+        // UFlash-style optical transport. Kept behind a launch extra so the
+        // legacy CameraX optical and acoustic paths remain the default.
+        if (getIntent() != null && getIntent().getBooleanExtra("uflash_optical", false)) {
+            Constants.uflashOptical = true;
+            if (getIntent().hasExtra("uflash_bit_ms")) {
+                Constants.uflashBitMs = getIntent().getLongExtra(
+                        "uflash_bit_ms", UflashConfig.BIT_PERIOD_MS);
+            }
+            if (getIntent().hasExtra("uflash_exposure_us")) {
+                Constants.uflashExposureUs = getIntent().getLongExtra(
+                        "uflash_exposure_us", UflashConfig.EXPOSURE_US);
+            }
+            if (getIntent().hasExtra("uflash_iso")) {
+                Constants.uflashIso = getIntent().getIntExtra("uflash_iso", UflashConfig.ISO);
+            }
+            if (getIntent().hasExtra("uflash_fps")) {
+                Constants.uflashFps = getIntent().getIntExtra("uflash_fps", UflashConfig.FPS);
+            }
+            if (getIntent().hasExtra("uflash_camera_id")) {
+                Constants.uflashCameraId = getIntent().getStringExtra("uflash_camera_id");
+            }
+            Utils.log("uflash_optical launch extra: OOK " + Constants.uflashBitMs
+                    + "ms, FEC 7/8, Camera2 manual RX");
+        }
 
         // request permission
         ActivityCompat.requestPermissions(this,
@@ -956,6 +980,13 @@ public class MainActivity extends AppCompatActivity implements SensorEventListen
     }
 
     private void bindCameraIfPermitted() {
+        if (Constants.uflashOptical) {
+            // The UFlash receiver owns Camera2 directly, and its torch TX uses
+            // CameraManager. Binding CameraX here would keep the camera busy and
+            // make both directions fail with a silent "camera in use" error.
+            Utils.logd("CameraX binding skipped: UFlash optical transport selected");
+            return;
+        }
         if (Constants.cameraProviderFuture == null) {
             return;
         }
@@ -1001,7 +1032,11 @@ public class MainActivity extends AppCompatActivity implements SensorEventListen
                 else if (permission.equals(Manifest.permission.CAMERA)) {
                     // the camera was bound in uiSetup before this permission existed, so bind it now
                     if (grantResult == PackageManager.PERMISSION_GRANTED) {
-                        bindCameraIfPermitted();
+                        if (Constants.uflashOptical) {
+                            uflashStartReceiverIfNeeded();
+                        } else {
+                            bindCameraIfPermitted();
+                        }
                     }
                 }
             }
@@ -1120,6 +1155,27 @@ public class MainActivity extends AppCompatActivity implements SensorEventListen
         }
     }
 
+    /** Whether the UFlash Camera2 receiver should be running on this device. */
+    private static boolean uflashReceiverShouldRun() {
+        return Constants.uflashOptical
+                && Constants.user != null
+                && Constants.user == Constants.User.Bob;
+    }
+
+    /**
+     * Hand the camera from CameraX to the UFlash receiver, then arm it.
+     * Must be called on the main thread when triggered from a permission
+     * callback; CameraHelper.releaseForTorch() handles both cases.
+     */
+    private static void uflashStartReceiverIfNeeded() {
+        if (!uflashReceiverShouldRun()) {
+            UflashImageLink.stopReceiver();
+            return;
+        }
+        CameraHelper.releaseForTorch();
+        UflashImageLink.startReceiver(av);
+    }
+
     /**
      * Bring the receive side in line with the medium switch, without starting a
      * transmission.
@@ -1134,6 +1190,14 @@ public class MainActivity extends AppCompatActivity implements SensorEventListen
      */
     private static void applyMediumToReceiver() {
         if (Constants.user == null || !Constants.user.equals(Constants.User.Bob)) {
+            return;
+        }
+        // The UFlash transport does not use CameraX or the legacy demodulator.
+        // It is selected explicitly by launch extra, so it is not routed by MoE.
+        if (Constants.uflashOptical) {
+            stopAcousticTask("UFlash optical transport");
+            CameraHelper.disarmOpticalReceiver();
+            uflashStartReceiverIfNeeded();
             return;
         }
         // The sender and receiver run independent routers, so while the MoE is
@@ -1373,6 +1437,15 @@ public class MainActivity extends AppCompatActivity implements SensorEventListen
             return;
         }
 
+        // The UFlash launch extra explicitly selects the optical flash link.
+        // Do not let a stale acoustic radio selection silently route this send
+        // to the microphone; the manual MoE behaviour stays untouched otherwise.
+        if (Constants.uflashOptical && medium != Constants.CommMedium.OPTICAL) {
+            Utils.log("uflash_optical forces the flash channel (was " + medium + ")");
+            medium = Constants.CommMedium.OPTICAL;
+            Constants.currentMedium = medium;
+        }
+
         // Refuse to start a transmission the codec cannot encode. Without the
         // encoder the task produces a zero-length token array, which reaches
         // decode_image and used to abort the process with "Inconsistent data
@@ -1529,6 +1602,10 @@ public class MainActivity extends AppCompatActivity implements SensorEventListen
         if (Constants.task != null) {
             Constants.task.cancel(true);
             Constants.task = null;
+        }
+        if (Constants.uflashOptical) {
+            UflashImageLink.stopReceiver();
+            UflashImageLink.cancelTransmitter();
         }
         if (Constants.timer!=null) {
             Constants.timer.cancel();

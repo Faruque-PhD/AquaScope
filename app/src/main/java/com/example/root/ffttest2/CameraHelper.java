@@ -331,6 +331,20 @@ public class CameraHelper {
 			// Nothing was ever bound, so nothing is holding the camera.
 			return true;
 		}
+		if (android.os.Looper.myLooper() == android.os.Looper.getMainLooper()) {
+			// Already on the main thread: post+await here would deadlock. This is
+			// the path used when camera permission is granted and the UFlash RX
+			// needs the camera immediately.
+			try {
+				boundProvider.unbindAll();
+				imageCapture = null;
+				Utils.logd("Camera session released for optical transmission");
+				return true;
+			} catch (Exception e) {
+				Utils.logd("Failed to release camera for torch: " + e);
+				return false;
+			}
+		}
 		final java.util.concurrent.CountDownLatch done = new java.util.concurrent.CountDownLatch(1);
 		final boolean[] ok = {false};
 		android.os.Handler main = new android.os.Handler(android.os.Looper.getMainLooper());

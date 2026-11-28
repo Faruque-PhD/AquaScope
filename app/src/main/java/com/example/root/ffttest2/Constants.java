@@ -265,6 +265,22 @@ public static boolean useMLMoE = false;
     public static final int[] OPTICAL_SYMBOL_MS_OPTIONS = {80, 100, 120, 150, 200, 300};
 
     /**
+     * Select the UFlash-style 35 ms OOK transport instead of the legacy CameraX
+     * optical demodulator. Set with {@code --ez uflash_optical true}; all other
+     * optical/acoustic behaviour stays unchanged when the extra is absent.
+     */
+    public static boolean uflashOptical = false;
+
+    /** OOK slot duration and Camera2 manual RX settings for the UFlash link. */
+    public static long uflashBitMs = UflashConfig.BIT_PERIOD_MS;
+    public static long uflashExposureUs = UflashConfig.EXPOSURE_US;
+    public static int uflashIso = UflashConfig.ISO;
+    public static int uflashFps = UflashConfig.FPS;
+
+    /** Optional receiver camera override; null uses the back camera without flash. */
+    public static String uflashCameraId = null;
+
+    /**
      * Snap any requested symbol duration onto the shared grid.
      *
      * @return the option closest to the request, clamped to the grid bounds.
