@@ -510,20 +510,124 @@ public class UflashReceiver {
     /** Observation inside [start, end), or 0 (erasure) when no camera frame covers it. */
     private int softForSlot(ArrayList<RowSample> samples, long start, long end,
                             double thr, double sw) {
+        return softForSlot(samples, start, end, thr, sw, 0);
+    }
+
+    /**
+     * Sampling strategies for one slot. Mode 0 is the original first-sample
+     * observation; modes 1 and 2 are CRC-gated fallbacks for runs where a strip
+     * near a slot boundary produces body errors.
+     */
+    private int softForSlot(ArrayList<RowSample> samples, long start, long end,
+                            double thr, double sw, int mode) {
         if (samples.isEmpty() || end <= start) {
             return 0;
         }
         int lo = lowerBound(samples, start);
-        if (lo >= samples.size() || samples.get(lo).t >= end) {
+        int hi = lo;
+        while (hi < samples.size() && samples.get(hi).t < end) {
+            hi++;
+        }
+        if (lo >= hi) {
             return 0;
         }
-        RowSample sample = samples.get(lo);
+
+        RowSample sample;
+        long dist;
+        if (mode == 1) {
+            // Sample closest to the slot centre.
+            long center = start + (end - start) / 2;
+            int best = lo;
+            long bestDist = Long.MAX_VALUE;
+            for (int i = lo; i < hi; i++) {
+                long d = Math.abs(samples.get(i).t - center);
+                if (d < bestDist) {
+                    bestDist = d;
+                    best = i;
+                }
+            }
+            sample = samples.get(best);
+            dist = Math.min(sample.t - start, end - sample.t);
+        } else if (mode == 2) {
+            // Mean luma of every sample in the slot, attenuated by the sample
+            // closest to an edge so a transition cannot become over-confident.
+            long sum = 0L;
+            long minEdge = Long.MAX_VALUE;
+            for (int i = lo; i < hi; i++) {
+                sum += samples.get(i).luma;
+                minEdge = Math.min(minEdge,
+                        Math.min(samples.get(i).t - start, end - samples.get(i).t));
+            }
+            int mean = (int) (sum / (hi - lo));
+            int v = softFromLuma(mean, thr, sw);
+            long edge = Math.min(bitPeriodNs / 10, 3_000_000L);
+            return (int) (v * minEdge / (double) edge);
+        } else {
+            sample = samples.get(lo);
+            dist = Math.min(sample.t - start, end - sample.t);
+        }
+
         int v = softFromLuma(sample.luma, thr, sw);
         // A strip drifting across a slot boundary is attenuated instead of hard
         // decided; RLL/Viterbi handle soft erasures better than a wrong bit.
         long edge = Math.min(bitPeriodNs / 10, 3_000_000L);
-        long dist = Math.min(sample.t - start, end - sample.t);
         return (int) (v * dist / (double) edge);
+    }
+
+    /** Rebuild a soft-frame buffer with a sampling mode and threshold offset. */
+    private int[] buildSoft(ArrayList<RowSample> samples, long t0, long lastT,
+                            long bp, double thr, double sw, int mode, int thrOffset) {
+        int maxBits = (int) Math.min(2500, (lastT - t0) / bp + 1L);
+        if (maxBits < 40) {
+            return null;
+        }
+        int[] soft = new int[maxBits];
+        double localThr = thr + thrOffset;
+        for (int k = 0; k < maxBits; k++) {
+            soft[k] = slotValue(samples, t0, k, bp, localThr, sw, mode);
+        }
+        return soft;
+    }
+
+    /**
+     * Re-align a candidate soft frame against the known 44-slot header. The
+     * CRC-gated sampling fallbacks use this so every candidate gets the same
+     * phase search before Viterbi/CRC decides.
+     */
+    private long refineHeaderTime(ArrayList<RowSample> samples, long alignedT,
+                                  long firstT, long lastT, long bp, double thr,
+                                  double sw, int mode, int thrOffset) {
+        int[] base = buildSoft(samples, alignedT, lastT, bp, thr, sw, mode, thrOffset);
+        if (base == null || base.length < UflashConfig.FRAME_SLOTS_7_8) {
+            return alignedT;
+        }
+        long needNs = (long) (UflashFrame.PREAMBLE_BITS + UflashFrame.START_BITS) * bp;
+        long step = Math.max(10_000L, bp / 32);
+        long bestDt = 0L;
+        int bestScore = scoreHeader(base);
+        int[] headerSoft = new int[KNOWN_HEADER.length];
+        for (long dt = -10L * bp; dt <= 10L * bp; dt += step) {
+            if (dt == 0L) {
+                continue;
+            }
+            long alt = alignedT + dt;
+            if (alt < firstT || lastT < alt + needNs) {
+                continue;
+            }
+            int altMax = (int) Math.min(2500, (lastT - alt) / bp + 1L);
+            if (altMax < UflashConfig.FRAME_SLOTS_7_8) {
+                continue;
+            }
+            for (int k = 0; k < KNOWN_HEADER.length; k++) {
+                headerSoft[k] = slotValue(samples, alt, k, bp, thr + thrOffset, sw, mode);
+            }
+            int sc = scoreHeader(headerSoft);
+            if (sc > bestScore) {
+                bestScore = sc;
+                bestDt = dt;
+            }
+        }
+        return alignedT + bestDt;
     }
 
     private void tryDecode(final ArrayList<RowSample> samples, final double thr,
@@ -588,15 +692,12 @@ public class UflashReceiver {
             return;
         }
 
-        int maxBits = (int) Math.min(2500, (lastT - t0) / bp + 1L);
-        if (maxBits < 40) {
+        long alignedT = t0;
+        int[] soft = buildSoft(samples, alignedT, lastT, bp, thr, sw, 0, 0);
+        if (soft == null) {
             return;
         }
-        long alignedT = t0;
-        int[] soft = new int[maxBits];
-        for (int k = 0; k < maxBits; k++) {
-            soft[k] = slotValue(samples, alignedT, k, bp, thr, sw);
-        }
+        int maxBits = soft.length;
         softBuf = soft;
         int erasures = 0;
         for (int s : soft) {
@@ -699,6 +800,45 @@ public class UflashReceiver {
             }
         }
 
+        String primaryFailure = UflashLink.lastFailure;
+        if (parsed == null && soft.length >= UflashConfig.FRAME_SLOTS_7_8) {
+            // CRC-gated fallbacks: alternate slot sampling can recover runs where a
+            // camera strip straddles a slot boundary. Each candidate is rebuilt and
+            // re-aligned against the known header; parseFrameSoft still decides.
+            int[] thresholdOffsets = {-12, 0, 12};
+            for (int mode = 1; mode <= 2 && parsed == null; mode++) {
+                for (int offset : thresholdOffsets) {
+                    int[] altSoft = buildSoft(samples, alignedT, lastT, bp, thr, sw,
+                            mode, offset);
+                    if (altSoft == null || altSoft.length < UflashConfig.FRAME_SLOTS_7_8) {
+                        continue;
+                    }
+                    long refinedT = refineHeaderTime(samples, alignedT, firstT, lastT,
+                            bp, thr, sw, mode, offset);
+                    if (refinedT != alignedT) {
+                        int[] reSoft = buildSoft(samples, refinedT, lastT, bp, thr, sw,
+                                mode, offset);
+                        if (reSoft != null
+                                && reSoft.length >= UflashConfig.FRAME_SLOTS_7_8) {
+                            altSoft = reSoft;
+                        }
+                    }
+                    UflashDecodeResult altParsed = UflashLink.parseFrameSoft(
+                            altSoft, puncturing, UflashConfig.PAYLOAD_BITS,
+                            knownStart, knownStop);
+                    if (altParsed != null) {
+                        parsed = altParsed;
+                        soft = altSoft;
+                        softBuf = altSoft;
+                        Log.d(TAG, "sampling fallback decoded mode=" + mode
+                                + " thrOffset=" + offset
+                                + " dt=" + ((refinedT - alignedT) / 1000) + "us");
+                        break;
+                    }
+                }
+            }
+        }
+
         if (parsed != null) {
             final int[] payload = parsed.payload;
             decodedCount++;
@@ -725,7 +865,7 @@ public class UflashReceiver {
             log.log("RX decoded frame #" + decodedCount + " (" + payload.length
                     + " bits, lock=" + score + ")");
         } else {
-            Log.d(TAG, "parse fail: " + UflashLink.lastFailure);
+            Log.d(TAG, "parse fail: " + primaryFailure);
             if (!debugFrameLogged && maxBits >= UflashConfig.FRAME_SLOTS_7_8) {
                 debugFrameLogged = true;
                 StringBuilder bits = new StringBuilder();
@@ -739,8 +879,13 @@ public class UflashReceiver {
 
     private int slotValue(ArrayList<RowSample> samples, long t0, int k,
                           long bp, double thr, double sw) {
+        return slotValue(samples, t0, k, bp, thr, sw, 0);
+    }
+
+    private int slotValue(ArrayList<RowSample> samples, long t0, int k,
+                          long bp, double thr, double sw, int mode) {
         long start = t0 + k * bp;
-        return softForSlot(samples, start, start + bp, thr, sw);
+        return softForSlot(samples, start, start + bp, thr, sw, mode);
     }
 
     private int scoreAt(ArrayList<RowSample> samples, long t0, long needNs,

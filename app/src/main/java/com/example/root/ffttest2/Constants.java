@@ -261,8 +261,12 @@ public static boolean useMLMoE = false;
     public static volatile int opticalSymbolDurationMs =
             FlashTransmitter.SYMBOL_DURATION_MS;
 
-    /** The values {@link #opticalSymbolDurationMs} may take, sender and receiver. */
-    public static final int[] OPTICAL_SYMBOL_MS_OPTIONS = {80, 100, 120, 150, 200, 300};
+    /**
+     * Legacy optical symbol durations offered in the UI. 35 ms is opt-in for
+     * experiments that want the UFlash slot width on the legacy spinner; the
+     * default remains 300 ms from {@link FlashTransmitter#SYMBOL_DURATION_MS}.
+     */
+    public static final int[] OPTICAL_SYMBOL_MS_OPTIONS = {35, 80, 100, 120, 150, 200, 300};
 
     /**
      * Select the UFlash-style 35 ms OOK transport instead of the legacy CameraX
