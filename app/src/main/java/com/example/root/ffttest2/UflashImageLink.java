@@ -93,13 +93,22 @@ public final class UflashImageLink {
                 onDecodedPayload(bits);
             }
         };
+        UflashReceiver.TokenListener tokenListener = new UflashReceiver.TokenListener() {
+            @Override
+            public void onTokens(long[] tokens, boolean[] tokenValid, int erasedTokenCount) {
+                onErasureTokens(tokens, tokenValid, erasedTokenCount);
+            }
+        };
 
         receiver = new UflashReceiver(activity, statusSink, logSink);
+        receiver.setTokenListener(tokenListener);
         receiver.start(cameraId, Constants.uflashExposureUs, Constants.uflashIso,
                 Constants.uflashFps, Constants.uflashBitMs,
                 ConvCodec.RATE_SEVEN_EIGHTHS, listener);
         Utils.log("UFlash RX started on camera " + cameraId + " (OOK, "
-                + Constants.uflashBitMs + "ms, FEC 7/8)");
+                + Constants.uflashBitMs + "ms, "
+                + (UflashConfig.useErasureMode(Constants.uflashBitMs)
+                        ? "raw/erasure + transformer" : "FEC 7/8") + ")");
         return true;
     }
 
@@ -132,10 +141,14 @@ public final class UflashImageLink {
     }
 
     private static boolean transmitPayload(Context context, int[] payload, String label) {
-        final int[] frame = UflashLink.buildFrame(payload, ConvCodec.RATE_SEVEN_EIGHTHS);
+        boolean erasureMode = UflashConfig.useErasureMode(Constants.uflashBitMs);
+        final int[] frame = erasureMode
+                ? UflashLink.buildErasureFrame(payload)
+                : UflashLink.buildFrame(payload, ConvCodec.RATE_SEVEN_EIGHTHS);
         Utils.log("UFlash TX: " + label + " -> " + payload.length + " payload bits -> "
                 + frame.length + " OOK slots (~"
-                + (frame.length * Constants.uflashBitMs / 1000) + "s)");
+                + (frame.length * Constants.uflashBitMs / 1000) + "s, "
+                + (erasureMode ? "raw/erasure" : "FEC 7/8") + ")");
 
         UflashTransmitter.LogSink logSink = new UflashTransmitter.LogSink() {
             @Override
@@ -194,6 +207,19 @@ public final class UflashImageLink {
         Utils.log("UFlash RX: " + payload.length + " bits -> " + bytes.length
                 + " bytes -> " + tokens.length + " tokens");
         MainActivity.decodeOpticalTokens(tokens, valid);
+    }
+
+    /** Short-slot RX: erased tokens go straight into the shared recovery path. */
+    private static void onErasureTokens(long[] tokens, boolean[] tokenValid,
+                                        int erasedTokenCount) {
+        if (Constants.opticalLinkCheck) {
+            Utils.log("UFlash erasure link check received " + tokens.length
+                    + " tokens (" + erasedTokenCount + " erased)");
+            return;
+        }
+        Utils.log("UFlash RX raw: " + tokens.length + " tokens, "
+                + erasedTokenCount + " erased; using recovery path");
+        MainActivity.decodeOpticalTokens(tokens, tokenValid);
     }
 
     private static int tokenBitsPerToken() {

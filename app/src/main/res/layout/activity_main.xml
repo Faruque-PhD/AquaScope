@@ -1467,7 +1467,7 @@
             android:layout_marginTop="16dp"
             android:text="  Log"
             app:layout_constraintStart_toStartOf="parent"
-            app:layout_constraintTop_toBottomOf="@+id/textViewCB" />
+            app:layout_constraintTop_toBottomOf="@+id/spinnerSymbolMs" />
 
         <Switch
             android:id="@+id/chirptypecontroller"

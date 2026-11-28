@@ -53,6 +53,14 @@ public class UflashReceiver {
         void onPayload(int[] bits);
     }
 
+    /**
+     * Short-slot path: tokens are delivered with their erasure mask so the
+     * receiver can run the same recovery transformer used by the acoustic path.
+     */
+    public interface TokenListener {
+        void onTokens(long[] tokens, boolean[] tokenValid, int erasedTokenCount);
+    }
+
     private static final String TAG = "UF_RX";
 
     /**
@@ -63,6 +71,9 @@ public class UflashReceiver {
      * decode incorrectly on otherwise good captures.
      */
     private static final int[] KNOWN_HEADER = buildKnownHeader();
+
+    /** Preamble + START only: the known prefix of the short-slot raw frame. */
+    private static final int[] KNOWN_PREFIX = buildKnownPrefix();
 
     private final Context context;
     private final CameraManager cameraManager;
@@ -91,6 +102,8 @@ public class UflashReceiver {
     private long bitPeriodNs;
     private int[] puncturing = ConvCodec.RATE_HALF;
     private PayloadListener payloadListener;
+    private TokenListener tokenListener;
+    private boolean rawErasureMode;
     private long epochNs = -1L;
     private int[] softBuf = new int[0];
     private final ArrayList<RowSample> rowSamples = new ArrayList<RowSample>();
@@ -140,12 +153,17 @@ public class UflashReceiver {
         this.log = log;
     }
 
+    public void setTokenListener(TokenListener listener) {
+        tokenListener = listener;
+    }
+
     @SuppressLint("MissingPermission")
     public void start(String cameraId, long exposureUs, int iso, int fps,
                       long bitPeriodMs, int[] punct, PayloadListener listener) {
         stop();
         puncturing = punct.clone();
         payloadListener = listener;
+        rawErasureMode = UflashConfig.useErasureMode(bitPeriodMs);
         bitPeriodNs = bitPeriodMs * 1_000_000L;
         epochNs = -1L;
         softBuf = new int[0];
@@ -577,7 +595,7 @@ public class UflashReceiver {
     /** Rebuild a soft-frame buffer with a sampling mode and threshold offset. */
     private int[] buildSoft(ArrayList<RowSample> samples, long t0, long lastT,
                             long bp, double thr, double sw, int mode, int thrOffset) {
-        int maxBits = (int) Math.min(2500, (lastT - t0) / bp + 1L);
+        int maxBits = (int) Math.min(5000, (lastT - t0) / bp + 1L);
         if (maxBits < 40) {
             return null;
         }
@@ -590,7 +608,7 @@ public class UflashReceiver {
     }
 
     /**
-     * Re-align a candidate soft frame against the known 44-slot header. The
+     * Re-align a candidate soft frame against the known header prefix. The
      * CRC-gated sampling fallbacks use this so every candidate gets the same
      * phase search before Viterbi/CRC decides.
      */
@@ -598,14 +616,14 @@ public class UflashReceiver {
                                   long firstT, long lastT, long bp, double thr,
                                   double sw, int mode, int thrOffset) {
         int[] base = buildSoft(samples, alignedT, lastT, bp, thr, sw, mode, thrOffset);
-        if (base == null || base.length < UflashConfig.FRAME_SLOTS_7_8) {
+        if (base == null || base.length < frameSlots()) {
             return alignedT;
         }
         long needNs = (long) (UflashFrame.PREAMBLE_BITS + UflashFrame.START_BITS) * bp;
         long step = Math.max(10_000L, bp / 32);
         long bestDt = 0L;
         int bestScore = scoreHeader(base);
-        int[] headerSoft = new int[KNOWN_HEADER.length];
+        int[] headerSoft = new int[knownHeader().length];
         for (long dt = -10L * bp; dt <= 10L * bp; dt += step) {
             if (dt == 0L) {
                 continue;
@@ -614,11 +632,11 @@ public class UflashReceiver {
             if (alt < firstT || lastT < alt + needNs) {
                 continue;
             }
-            int altMax = (int) Math.min(2500, (lastT - alt) / bp + 1L);
-            if (altMax < UflashConfig.FRAME_SLOTS_7_8) {
+            int altMax = (int) Math.min(5000, (lastT - alt) / bp + 1L);
+            if (altMax < frameSlots()) {
                 continue;
             }
-            for (int k = 0; k < KNOWN_HEADER.length; k++) {
+            for (int k = 0; k < knownHeader().length; k++) {
                 headerSoft[k] = slotValue(samples, alt, k, bp, thr + thrOffset, sw, mode);
             }
             int sc = scoreHeader(headerSoft);
@@ -693,7 +711,7 @@ public class UflashReceiver {
         }
 
         long alignedT = t0;
-        int[] soft = buildSoft(samples, alignedT, lastT, bp, thr, sw, 0, 0);
+        int[] soft = buildSoft(samples, alignedT, lastT, bp, thr, sw, samplingMode(), 0);
         if (soft == null) {
             return;
         }
@@ -716,18 +734,18 @@ public class UflashReceiver {
         int knownStop = knownStart + UflashFrame.START_BITS + lineLen;
 
         // Preamble+START acquisition can be a fraction of a slot early. Once a
-        // whole frame is buffered, re-align against the 44 known on-air slots
-        // (preamble, START and RLL(LEN=768)) before spending CPU on Viterbi.
-        if (maxBits >= UflashConfig.FRAME_SLOTS_7_8) {
+        // whole frame is buffered, re-align against the known on-air prefix
+        // (preamble + START, plus RLL(LEN=768) on the FEC frame).
+        if (maxBits >= frameSlots()) {
             long step = Math.max(10_000L, bp / 32);
             long bestDt = 0L;
             int bestScore = scoreHeader(soft);
             // Preamble+START correlation can lock several slots away from the real
             // frame start when camera samples land near slot boundaries. Search a
-            // full slot window against the 44 known header slots. Only the header
+            // full slot window against the known header prefix. Only the header
             // is rebuilt per candidate; the complete soft frame is rebuilt once
             // for the winning phase.
-            final int knownLen = KNOWN_HEADER.length;
+            final int knownLen = knownHeader().length;
             int[] headerSoft = new int[knownLen];
             for (long dt = -10L * bp; dt <= 10L * bp; dt += step) {
                 if (dt == 0L) {
@@ -737,12 +755,12 @@ public class UflashReceiver {
                 if (alt < firstT || lastT < alt + needNs) {
                     continue;
                 }
-                int altMax = (int) Math.min(2500, (lastT - alt) / bp + 1L);
-                if (altMax < UflashConfig.FRAME_SLOTS_7_8) {
+                int altMax = (int) Math.min(5000, (lastT - alt) / bp + 1L);
+                if (altMax < frameSlots()) {
                     continue;
                 }
                 for (int k = 0; k < knownLen; k++) {
-                    headerSoft[k] = slotValue(samples, alt, k, bp, thr, sw);
+                    headerSoft[k] = slotValue(samples, alt, k, bp, thr, sw, samplingMode());
                 }
                 int sc = scoreHeader(headerSoft);
                 if (sc > bestScore) {
@@ -752,10 +770,10 @@ public class UflashReceiver {
             }
             if (bestDt != 0L) {
                 alignedT += bestDt;
-                int altMax = (int) Math.min(2500, (lastT - alignedT) / bp + 1L);
+                int altMax = (int) Math.min(5000, (lastT - alignedT) / bp + 1L);
                 int[] refined = new int[altMax];
                 for (int k = 0; k < altMax; k++) {
-                    refined[k] = slotValue(samples, alignedT, k, bp, thr, sw);
+                    refined[k] = slotValue(samples, alignedT, k, bp, thr, sw, samplingMode());
                 }
                 soft = refined;
                 softBuf = soft;
@@ -764,9 +782,21 @@ public class UflashReceiver {
             }
         }
 
+        if (rawErasureMode) {
+            UflashErasureResult erasure = UflashLink.parseErasureFrameSoft(
+                    soft, UflashConfig.PAYLOAD_BITS);
+            if (erasure != null) {
+                deliverErasureTokens(erasure, frameTs);
+            } else {
+                Log.d(TAG, "raw parse fail: " + UflashLink.lastFailure);
+                logHardBits(soft, maxBits);
+            }
+            return;
+        }
+
         UflashDecodeResult parsed = UflashLink.parseFrameSoft(
                 soft, puncturing, UflashConfig.PAYLOAD_BITS, knownStart, knownStop);
-        if (parsed == null && maxBits >= UflashConfig.FRAME_SLOTS_7_8) {
+        if (parsed == null && maxBits >= frameSlots()) {
             long step = Math.max(50_000L, bp / 64);
             for (int mag = 1; mag <= 128; mag++) {
                 boolean done = false;
@@ -776,7 +806,7 @@ public class UflashReceiver {
                     if (alt < firstT || alt > lastT || lastT < alt + needNs) {
                         continue;
                     }
-                    int altMax = (int) Math.min(2500, (lastT - alt) / bp + 1L);
+                    int altMax = (int) Math.min(5000, (lastT - alt) / bp + 1L);
                     if (altMax < 40) {
                         continue;
                     }
@@ -801,7 +831,7 @@ public class UflashReceiver {
         }
 
         String primaryFailure = UflashLink.lastFailure;
-        if (parsed == null && soft.length >= UflashConfig.FRAME_SLOTS_7_8) {
+        if (parsed == null && soft.length >= frameSlots()) {
             // CRC-gated fallbacks: alternate slot sampling can recover runs where a
             // camera strip straddles a slot boundary. Each candidate is rebuilt and
             // re-aligned against the known header; parseFrameSoft still decides.
@@ -810,7 +840,7 @@ public class UflashReceiver {
                 for (int offset : thresholdOffsets) {
                     int[] altSoft = buildSoft(samples, alignedT, lastT, bp, thr, sw,
                             mode, offset);
-                    if (altSoft == null || altSoft.length < UflashConfig.FRAME_SLOTS_7_8) {
+                    if (altSoft == null || altSoft.length < frameSlots()) {
                         continue;
                     }
                     long refinedT = refineHeaderTime(samples, alignedT, firstT, lastT,
@@ -819,7 +849,7 @@ public class UflashReceiver {
                         int[] reSoft = buildSoft(samples, refinedT, lastT, bp, thr, sw,
                                 mode, offset);
                         if (reSoft != null
-                                && reSoft.length >= UflashConfig.FRAME_SLOTS_7_8) {
+                                && reSoft.length >= frameSlots()) {
                             altSoft = reSoft;
                         }
                     }
@@ -852,29 +882,95 @@ public class UflashReceiver {
                 listener.onPayload(payload);
             }
             final int score = lockedScore;
-            cameraHandler.post(new Runnable() {
-                @Override
-                public void run() {
-                    rowSamples.clear();
-                    softBuf = new int[0];
-                    epochNs = frameTs;
-                    lockedT = -1L;
-                    lockedScore = 0;
-                }
-            });
+            resetAfterDecode(frameTs);
             log.log("RX decoded frame #" + decodedCount + " (" + payload.length
                     + " bits, lock=" + score + ")");
         } else {
             Log.d(TAG, "parse fail: " + primaryFailure);
-            if (!debugFrameLogged && maxBits >= UflashConfig.FRAME_SLOTS_7_8) {
-                debugFrameLogged = true;
-                StringBuilder bits = new StringBuilder();
-                for (int i = 0; i < Math.min(maxBits, UflashConfig.FRAME_SLOTS_7_8); i++) {
-                    bits.append(soft[i] > 0 ? '1' : (soft[i] < 0 ? '0' : '?'));
-                }
-                Log.d(TAG, "hardBits=" + bits);
+            logHardBits(soft, maxBits);
+        }
+    }
+
+    private void resetAfterDecode(long frameTs) {
+        cameraHandler.post(new Runnable() {
+            @Override
+            public void run() {
+                rowSamples.clear();
+                softBuf = new int[0];
+                epochNs = frameTs;
+                lockedT = -1L;
+                lockedScore = 0;
+            }
+        });
+    }
+
+    private void logHardBits(int[] soft, int maxBits) {
+        if (debugFrameLogged || maxBits < frameSlots()) {
+            return;
+        }
+        debugFrameLogged = true;
+        StringBuilder bits = new StringBuilder();
+        for (int i = 0; i < Math.min(maxBits, frameSlots()); i++) {
+            bits.append(soft[i] > 0 ? '1' : (soft[i] < 0 ? '0' : '?'));
+        }
+        Log.d(TAG, "hardBits=" + bits);
+    }
+
+    /**
+     * Turn raw-frame payload observations into tokens with erasure markers and
+     * hand them to the same image decoder/recovery path used everywhere else.
+     */
+    private void deliverErasureTokens(UflashErasureResult result, long frameTs) {
+        long[] tokens = new long[UflashConfig.TOKEN_COUNT];
+        boolean[] valid = new boolean[UflashConfig.TOKEN_COUNT];
+        int erasedTokens = 0;
+        int erasedBits = 0;
+        int[] observedPerToken = new int[13];
+        StringBuilder bits = new StringBuilder();
+        for (int i = 0; i < result.bits.length; i++) {
+            bits.append(result.valid[i] ? (result.bits[i] == 1 ? '1' : '0') : '?');
+            if (!result.valid[i]) {
+                erasedBits++;
             }
         }
+        for (int t = 0; t < tokens.length; t++) {
+            int value = 0;
+            boolean ok = true;
+            int observed = 0;
+            for (int b = 0; b < 12; b++) {
+                int idx = t * 12 + b;
+                if (idx >= result.bits.length || !result.valid[idx]) {
+                    ok = false;
+                } else {
+                    observed++;
+                    value = (value << 1) | result.bits[idx];
+                }
+            }
+            observedPerToken[observed]++;
+            valid[t] = ok;
+            tokens[t] = ok ? value : Utils.ERASURE_MARKER;
+            if (!ok) {
+                erasedTokens++;
+            }
+        }
+        StringBuilder hist = new StringBuilder("observed bits/token:");
+        for (int i = 0; i < observedPerToken.length; i++) {
+            if (observedPerToken[i] > 0) {
+                hist.append(" ").append(i).append(":").append(observedPerToken[i]);
+            }
+        }
+        log.log(hist.toString());
+        lastDecoded = bits.toString();
+
+        TokenListener listener = tokenListener;
+        if (listener != null) {
+            listener.onTokens(tokens, valid, erasedTokens);
+        }
+        resetAfterDecode(frameTs);
+        decodedCount++;
+        log.log("RX erasure frame #" + decodedCount + " (" + result.bits.length
+                + " bits, " + erasedBits + " erased bits, " + erasedTokens
+                + " erased tokens, lock=" + lockedScore + ")");
     }
 
     private int slotValue(ArrayList<RowSample> samples, long t0, int k,
@@ -915,12 +1011,27 @@ public class UflashReceiver {
         return score;
     }
 
-    /** Correlate a soft slot array against the fixed 44-slot on-air header. */
-    private static int scoreHeader(int[] soft) {
+    private int[] knownHeader() {
+        return rawErasureMode ? KNOWN_PREFIX : KNOWN_HEADER;
+    }
+
+    private int frameSlots() {
+        return rawErasureMode ? UflashConfig.FRAME_SLOTS_ERASURE
+                : UflashConfig.FRAME_SLOTS_7_8;
+    }
+
+    /** Centre sampling avoids boundary strips on the short-slot raw frame. */
+    private int samplingMode() {
+        return rawErasureMode ? 1 : 0;
+    }
+
+    /** Correlate a soft slot array against the known on-air prefix. */
+    private int scoreHeader(int[] soft) {
         int score = 0;
-        int n = Math.min(KNOWN_HEADER.length, soft.length);
+        int[] known = knownHeader();
+        int n = Math.min(known.length, soft.length);
         for (int k = 0; k < n; k++) {
-            score += (KNOWN_HEADER[k] == 1) ? soft[k] : -soft[k];
+            score += (known[k] == 1) ? soft[k] : -soft[k];
         }
         return score;
     }
@@ -983,6 +1094,14 @@ public class UflashReceiver {
             this.t = t;
             this.luma = luma;
         }
+    }
+
+    private static int[] buildKnownPrefix() {
+        int[] prefix = new int[UflashFrame.PREAMBLE_BITS + UflashFrame.START_BITS];
+        System.arraycopy(UflashFrame.PREAMBLE, 0, prefix, 0, UflashFrame.PREAMBLE.length);
+        System.arraycopy(UflashFrame.START, 0, prefix,
+                UflashFrame.PREAMBLE.length, UflashFrame.START.length);
+        return prefix;
     }
 
     private static int[] buildKnownHeader() {

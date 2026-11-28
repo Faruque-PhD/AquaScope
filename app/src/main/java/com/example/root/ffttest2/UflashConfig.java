@@ -27,4 +27,29 @@ public final class UflashConfig {
 
     /** Full frame length for the 768-bit / 7/8-FEC OOK frame. */
     public static final int FRAME_SLOTS_7_8 = 1172;
+
+    /**
+     * Copies of every payload bit in the short-slot frame. At 17 ms a 30 fps
+     * camera misses about half of all slots; five separated copies make a bit
+     * observation almost certain (~96%), so roughly 39 of 64 tokens arrive
+     * complete and the transformer repairs the rest. Fewer copies leave too
+     * few complete tokens: with one copy every token has unobserved bits.
+     */
+    public static final int ERASURE_REPEATS = 5;
+
+    /**
+     * Full frame length for the unfec-coded erasure frame used below 35 ms:
+     * 16-slot preamble, 8-slot START, 768 x 5 repeated payload slots, 8-slot STOP.
+     */
+    public static final int FRAME_SLOTS_ERASURE =
+            16 + 8 + PAYLOAD_BITS * ERASURE_REPEATS + 8;
+
+    /**
+     * A 30 fps rolling shutter can only sample roughly half the slots at 17 ms.
+     * FEC 7/8 cannot repair that many erasures, so short slots switch to the
+     * repeated raw frame and hand erased tokens to the recovery transformer.
+     */
+    public static boolean useErasureMode(long bitPeriodMs) {
+        return bitPeriodMs < BIT_PERIOD_MS;
+    }
 }

@@ -27,6 +27,7 @@ import android.text.TextWatcher;
 import android.text.method.ScrollingMovementMethod;
 import android.util.Log;
 import android.view.LayoutInflater;
+import android.view.MotionEvent;
 import android.view.View;
 import android.view.Window;
 import android.view.WindowManager;
@@ -908,7 +909,10 @@ public class MainActivity extends AppCompatActivity implements SensorEventListen
                 Constants.uflashCameraId = getIntent().getStringExtra("uflash_camera_id");
             }
             Utils.log("uflash_optical launch extra: OOK " + Constants.uflashBitMs
-                    + "ms, FEC 7/8, Camera2 manual RX");
+                    + "ms, "
+                    + (UflashConfig.useErasureMode(Constants.uflashBitMs)
+                            ? "raw/erasure + transformer" : "FEC 7/8")
+                    + ", Camera2 manual RX");
         }
 
         // request permission
@@ -2751,21 +2755,51 @@ public class MainActivity extends AppCompatActivity implements SensorEventListen
         Spinner symbolSpinner = (Spinner) findViewById(R.id.spinnerSymbolMs);
         symbolSpinner.setAdapter(symbolAdapter);
         int defaultSymbolMs = Constants.snapSymbolDurationMs(Constants.opticalSymbolDurationMs);
-        symbolSpinner.setSelection(symbolOptions.indexOf(String.valueOf(defaultSymbolMs)));
+        // setSelection() can deliver onItemSelected synchronously or one message
+        // later. Counting callbacks is therefore racy; only a real touch may
+        // apply a selection. This keeps the startup defaults intact: 300 ms for
+        // legacy optical and UflashConfig.BIT_PERIOD_MS (35 ms) for UFlash.
+        final boolean[] userTouchedSpinner = {false};
+        symbolSpinner.setOnTouchListener(new View.OnTouchListener() {
+            @Override
+            public boolean onTouch(View v, MotionEvent event) {
+                if (event.getAction() == MotionEvent.ACTION_UP) {
+                    userTouchedSpinner[0] = true;
+                }
+                return false;
+            }
+        });
         symbolSpinner.setOnItemSelectedListener(new AdapterView.OnItemSelectedListener() {
             @Override
             public void onItemSelected(AdapterView<?> parent, View view, int position, long id) {
-                Constants.opticalSymbolDurationMs = Integer.parseInt(symbolOptions.get(position));
+                if (!userTouchedSpinner[0]) {
+                    return;
+                }
+                int ms = Integer.parseInt(symbolOptions.get(position));
+                Constants.opticalSymbolDurationMs = ms;
                 PreferenceManager.getDefaultSharedPreferences(MainActivity.this)
-                        .edit().putInt("optical_symbol_ms", Constants.opticalSymbolDurationMs).apply();
+                        .edit().putInt("optical_symbol_ms", ms).apply();
+                if (Constants.uflashOptical) {
+                    // The OOK slot duration is normally 35 ms from UflashConfig;
+                    // choosing 17 ms here is an explicit opt-in to the raw
+                    // erasure/transformer mode and must re-arm the receiver.
+                    Constants.uflashBitMs = ms;
+                    Utils.log("UFlash slot duration set to " + ms + "ms ("
+                            + (UflashConfig.useErasureMode(ms)
+                                    ? "raw/erasure + transformer" : "FEC 7/8") + ")");
+                    if (uflashReceiverShouldRun()) {
+                        uflashStartReceiverIfNeeded();
+                    }
+                }
                 updateMoeStatus();
-                Utils.log("optical symbol duration set to " + Constants.opticalSymbolDurationMs + "ms");
+                Utils.log("optical symbol duration set to " + ms + "ms");
             }
 
             @Override
             public void onNothingSelected(AdapterView <?> parent) {
             }
         });
+        symbolSpinner.setSelection(symbolOptions.indexOf(String.valueOf(defaultSymbolMs)));
 
         Constants.et1 = (EditText) findViewById(R.id.editTextNumber);
         Constants.et2 = (EditText) findViewById(R.id.editTextNumber2);

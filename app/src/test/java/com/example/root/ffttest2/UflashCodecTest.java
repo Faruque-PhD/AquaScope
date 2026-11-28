@@ -6,7 +6,9 @@ import java.util.Arrays;
 
 import static org.junit.Assert.assertArrayEquals;
 import static org.junit.Assert.assertEquals;
+import static org.junit.Assert.assertFalse;
 import static org.junit.Assert.assertNotNull;
+import static org.junit.Assert.assertTrue;
 
 /** JVM-only checks for the ported UFlash frame/FEC chain. */
 public class UflashCodecTest {
@@ -69,5 +71,49 @@ public class UflashCodecTest {
         assertEquals(960, line.length);
         SoftResult decoded = Rll4b5b.decodeSoft(line);
         assertArrayEquals(nibbleBits, decoded.bits);
+    }
+
+    @Test
+    public void shortSlotUsesRawErasureMode() {
+        assertTrue(UflashConfig.useErasureMode(17));
+        assertFalse(UflashConfig.useErasureMode(35));
+    }
+
+    @Test
+    public void erasureFrameHasRawPayloadLength() {
+        int[] frame = UflashLink.buildErasureFrame(
+                UflashPrbs.bits(UflashConfig.PAYLOAD_BITS));
+        assertEquals(UflashConfig.FRAME_SLOTS_ERASURE, frame.length);
+        assertEquals(3872, UflashConfig.FRAME_SLOTS_ERASURE);
+    }
+
+    @Test
+    public void erasureFrameMarksErasedBitsWithoutRejectingTheFrame() {
+        int[] payload = UflashPrbs.bits(UflashConfig.PAYLOAD_BITS);
+        int[] frame = UflashLink.buildErasureFrame(payload);
+        int payloadStart = UflashFrame.PREAMBLE_BITS + UflashFrame.START_BITS;
+        int[] soft = new int[frame.length];
+        for (int i = 0; i < frame.length; i++) {
+            soft[i] = (frame[i] == 1) ? 100 : -100;
+        }
+        // Erase every copy of half the bits: one surviving copy must still
+        // recover the other half, matching the 17 ms camera measurements.
+        for (int i = 0; i < UflashConfig.PAYLOAD_BITS; i += 2) {
+            for (int r = 0; r < UflashConfig.ERASURE_REPEATS; r++) {
+                soft[payloadStart + r * UflashConfig.PAYLOAD_BITS + i] = 0;
+            }
+        }
+        UflashErasureResult result = UflashLink.parseErasureFrameSoft(
+                soft, UflashConfig.PAYLOAD_BITS);
+        assertNotNull(UflashLink.lastFailure, result);
+        int erased = 0;
+        for (int i = 0; i < result.bits.length; i++) {
+            if (!result.valid[i]) {
+                erased++;
+            } else {
+                assertEquals(payload[i], result.bits[i]);
+            }
+        }
+        assertEquals(UflashConfig.PAYLOAD_BITS / 2, erased);
     }
 }

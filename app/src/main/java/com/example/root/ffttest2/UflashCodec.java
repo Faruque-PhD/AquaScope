@@ -507,6 +507,76 @@ final class UflashLink {
                 + " stopRun=" + stopRunStart + ") " + lastDetail);
     }
 
+    /**
+     * Build the short-slot frame: preamble/START, then every payload bit
+     * repeated {@link UflashConfig#ERASURE_REPEATS} times, then STOP. No FEC,
+     * RLL or CRC: at 17 ms those overhead slots would be erased too, and the
+     * recovery transformer needs complete tokens, not 12% FEC redundancy.
+     *
+     * <p>Copies are aligned by bit index and separated by one full payload,
+     * so a rolling-shutter gap cannot erase every copy of the same bit.
+     */
+    static int[] buildErasureFrame(int[] payload) {
+        int bodyBits = payload.length * UflashConfig.ERASURE_REPEATS;
+        int[] frame = new int[UflashFrame.PREAMBLE_BITS + UflashFrame.START_BITS
+                + bodyBits + UflashFrame.STOP_BITS];
+        int o = 0;
+        System.arraycopy(UflashFrame.PREAMBLE, 0, frame, o, UflashFrame.PREAMBLE.length);
+        o += UflashFrame.PREAMBLE.length;
+        System.arraycopy(UflashFrame.START, 0, frame, o, UflashFrame.START.length);
+        o += UflashFrame.START.length;
+        for (int r = 0; r < UflashConfig.ERASURE_REPEATS; r++) {
+            System.arraycopy(payload, 0, frame, o + r * payload.length, payload.length);
+        }
+        o += bodyBits;
+        System.arraycopy(UflashFrame.STOP, 0, frame, o, UflashFrame.STOP.length);
+        return frame;
+    }
+
+    /** Soft magnitude below this is treated as "no reliable observation". */
+    static final int ERASURE_SOFT_MIN = 30;
+
+    /**
+     * Parse an erasure frame. The returned bit array is always the full payload
+     * length; {@code valid} marks which bits had at least one usable copy. The
+     * highest-magnitude observation wins, so a weak boundary strip cannot
+     * override a clean one.
+     */
+    static UflashErasureResult parseErasureFrameSoft(int[] soft, int payloadBits) {
+        int bodyStart = UflashFrame.PREAMBLE_BITS + UflashFrame.START_BITS;
+        int bodyBits = payloadBits * UflashConfig.ERASURE_REPEATS;
+        if (soft == null || bodyStart + bodyBits > soft.length) {
+            return failErasure("truncated repeated raw payload (need "
+                    + (bodyStart + bodyBits) + " slots, have "
+                    + (soft == null ? 0 : soft.length) + ")");
+        }
+        int[] bits = new int[payloadBits];
+        boolean[] valid = new boolean[payloadBits];
+        for (int i = 0; i < payloadBits; i++) {
+            int bestMag = ERASURE_SOFT_MIN - 1;
+            int bestSoft = 0;
+            for (int r = 0; r < UflashConfig.ERASURE_REPEATS; r++) {
+                int s = soft[bodyStart + r * payloadBits + i];
+                int mag = Math.abs(s);
+                if (mag > bestMag) {
+                    bestMag = mag;
+                    bestSoft = s;
+                }
+            }
+            if (bestMag >= ERASURE_SOFT_MIN) {
+                bits[i] = (bestSoft > 0) ? 1 : 0;
+                valid[i] = true;
+            }
+        }
+        lastFailure = "";
+        return new UflashErasureResult(bits, valid);
+    }
+
+    private static UflashErasureResult failErasure(String reason) {
+        lastFailure = reason;
+        return null;
+    }
+
     private static UflashDecodeResult fail(String reason) {
         lastFailure = reason;
         return null;
@@ -516,6 +586,17 @@ final class UflashLink {
         for (int b : bits) {
             out.add(b);
         }
+    }
+}
+
+/** Raw-frame payload bits plus the observation mask handed to the transformer. */
+final class UflashErasureResult {
+    final int[] bits;
+    final boolean[] valid;
+
+    UflashErasureResult(int[] bits, boolean[] valid) {
+        this.bits = bits;
+        this.valid = valid;
     }
 }
 
