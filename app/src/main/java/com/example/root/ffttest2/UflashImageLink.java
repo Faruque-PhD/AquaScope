@@ -28,6 +28,11 @@ public final class UflashImageLink {
         return Constants.uflashOptical;
     }
 
+    /** Whether the Camera2 receiver currently owns the camera. */
+    public static synchronized boolean isReceiverRunning() {
+        return receiver != null;
+    }
+
     /** Stop any receive session. Safe to call repeatedly. */
     public static synchronized void stopReceiver() {
         if (receiver != null) {

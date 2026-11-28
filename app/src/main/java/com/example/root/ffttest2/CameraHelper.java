@@ -215,10 +215,25 @@ public class CameraHelper {
 
 	public static void takePicture2() {
 		Utils.log("camera capture");
-		// While the receiver is armed the analysis use case owns the camera on its
-		// own and imageCapture is unbound, so a shutter press would otherwise do
-		// nothing. Step the demodulator aside for the shot and put it back once
-		// the capture has finished, leaving the link armed.
+		// Under uflash_optical the Camera2 receiver owns the camera and CameraX
+		// was never bound. Stop it, give CameraX the device for one shutter press,
+		// then put the receiver back so the link is still armed afterwards.
+		if (imageCapture == null && UflashImageLink.isReceiverRunning()) {
+			UflashImageLink.stopReceiver();
+			Utils.log("Camera: UFlash receiver paused for photo capture");
+			MainActivity.bindCameraForCapture(new Runnable() {
+				@Override
+				public void run() {
+					takePictureInternal(true, true);
+				}
+			});
+			return;
+		}
+
+		// While the legacy receiver is armed the analysis use case owns the camera
+		// on its own and imageCapture is unbound, so a shutter press would
+		// otherwise do nothing. Step the demodulator aside for the shot and put it
+		// back once the capture has finished, leaving the link armed.
 		final boolean temporarilyDisarmed;
 		if (imageCapture == null && opticalAnalysis != null) {
 			opticalAnalysis = null;
@@ -230,10 +245,13 @@ public class CameraHelper {
 		} else {
 			temporarilyDisarmed = false;
 		}
+		takePictureInternal(temporarilyDisarmed, false);
+	}
+
+	private static void takePictureInternal(final boolean temporarilyDisarmed,
+			final boolean uflashHandover) {
 		if (imageCapture == null || imageView == null) {
-			if (temporarilyDisarmed) {
-				ensureOpticalReceiverArmed();
-			}
+			restoreReceiverAfterCapture(temporarilyDisarmed, uflashHandover);
 			showMessage("Camera is not ready. Allow camera access, then press Camera again.");
 			return;
 		}
@@ -249,6 +267,13 @@ public class CameraHelper {
 							Bitmap croppedBitmap = cropCenterSquare(rotatedBitmap);
 							Bitmap scaledBitmap = Bitmap.createScaledBitmap(croppedBitmap, Constants.compressImageSize, Constants.compressImageSize, true);
 							Constants.currentCameraCapture = scaledBitmap;
+							if (Constants.uflashOptical) {
+								// A photo taken here is the image the next send must
+								// carry. Without this the default testExp mode would
+								// silently transmit the preloaded base image.
+								Constants.expMode = Constants.Experiment.end2endCam;
+								Utils.log("UFlash capture selected for transmission (end2endCam)");
+							}
 
 							// The shutter is the cheapest turbidity sample available:
 							// the operator has just pointed the camera at the thing
@@ -273,20 +298,7 @@ public class CameraHelper {
 						} finally {
 							image.close();
 							cameraExecutor.shutdown();
-							if (temporarilyDisarmed) {
-								// This callback runs on the camera executor, but
-								// bindToLifecycle has to be called from the main
-								// thread, so marshal the restore the same way
-								// releaseForTorch marshals its unbindAll.
-								new android.os.Handler(android.os.Looper.getMainLooper())
-										.post(new Runnable() {
-											@Override
-											public void run() {
-												ensureOpticalReceiverArmed();
-												Utils.log("Camera: optical analysis re-armed after capture");
-											}
-										});
-							}
+							restoreReceiverAfterCapture(temporarilyDisarmed, uflashHandover);
 						}
 					}
 
@@ -295,19 +307,34 @@ public class CameraHelper {
 						Utils.logd("Error taking picture: " + error.getMessage());
 						showMessage("Photo failed: " + error.getMessage());
 						cameraExecutor.shutdown();
-						if (temporarilyDisarmed) {
-							new android.os.Handler(android.os.Looper.getMainLooper())
-									.post(new Runnable() {
-										@Override
-										public void run() {
-											ensureOpticalReceiverArmed();
-											Utils.log("Camera: optical analysis re-armed after capture error");
-										}
-									});
-						}
+						restoreReceiverAfterCapture(temporarilyDisarmed, uflashHandover);
 					}
 				}
 		);
+	}
+
+	/**
+	 * Put the previous receiver back after a shutter press. Both restores have to
+	 * run on the main thread: CameraX bindToLifecycle and the Camera2 session
+	 * open are main-thread operations.
+	 */
+	private static void restoreReceiverAfterCapture(final boolean temporarilyDisarmed,
+			final boolean uflashHandover) {
+		if (!temporarilyDisarmed) {
+			return;
+		}
+		new android.os.Handler(android.os.Looper.getMainLooper()).post(new Runnable() {
+			@Override
+			public void run() {
+				if (uflashHandover) {
+					MainActivity.rearmReceiverIfNeeded();
+					Utils.log("Camera: UFlash receiver re-armed after capture");
+				} else {
+					ensureOpticalReceiverArmed();
+					Utils.log("Camera: optical analysis re-armed after capture");
+				}
+			}
+		});
 	}
 
 	/**

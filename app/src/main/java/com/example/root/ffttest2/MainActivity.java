@@ -334,8 +334,15 @@ public class MainActivity extends AppCompatActivity implements SensorEventListen
                     Constants.soundSpeed = 1500; // sound speed in water
                 }
 
-                // overwrite the experiment mode
-                Constants.expMode = Constants.Experiment.dataCollection;
+                // overwrite the experiment mode. A UFlash photo captured in this
+                // app is the image to send: keep the mode the shutter selected,
+                // otherwise FINISH would silently replace it with the preloaded
+                // dataCollection image.
+                if (Constants.uflashOptical && Constants.currentCameraCapture != null) {
+                    Utils.log("FINISH: keeping end2endCam for UFlash captured image");
+                } else {
+                    Constants.expMode = Constants.Experiment.dataCollection;
+                }
                 Constants.Send_Delay = 5000; // 15 S the actual time is 25S controlled by datacollection_proposed_time
 
                 // build file structure
@@ -980,18 +987,36 @@ public class MainActivity extends AppCompatActivity implements SensorEventListen
     }
 
     private void bindCameraIfPermitted() {
-        if (Constants.uflashOptical) {
+        bindCameraIfPermitted(false, null);
+    }
+
+    /**
+     * Bind CameraX for a shutter press. Normally skipped under uflash_optical
+     * because the UFlash receiver owns Camera2; the capture path calls this
+     * with force=true after stopping that receiver.
+     */
+    private void bindCameraIfPermitted(final boolean force, final Runnable onBound) {
+        if (Constants.uflashOptical && !force) {
             // The UFlash receiver owns Camera2 directly, and its torch TX uses
             // CameraManager. Binding CameraX here would keep the camera busy and
             // make both directions fail with a silent "camera in use" error.
             Utils.logd("CameraX binding skipped: UFlash optical transport selected");
+            if (onBound != null) {
+                onBound.run();
+            }
             return;
         }
         if (Constants.cameraProviderFuture == null) {
+            if (onBound != null) {
+                onBound.run();
+            }
             return;
         }
         if (ContextCompat.checkSelfPermission(this, Manifest.permission.CAMERA) != PackageManager.PERMISSION_GRANTED) {
             Utils.logd("camera permission not granted yet, camera will be bound once it is granted");
+            if (onBound != null) {
+                onBound.run();
+            }
             return;
         }
         Constants.cameraProviderFuture.addListener(() -> {
@@ -1001,7 +1026,45 @@ public class MainActivity extends AppCompatActivity implements SensorEventListen
             } catch (ExecutionException | InterruptedException e) {
                 Utils.logd("Error getting camera provider: " + e.getMessage());
             }
+            if (onBound != null) {
+                onBound.run();
+            }
         }, ContextCompat.getMainExecutor(this));
+    }
+
+    /** Called by CameraHelper after briefly handing the camera over for a photo. */
+    public static void bindCameraForCapture(final Runnable onBound) {
+        if (!(av instanceof MainActivity)) {
+            if (onBound != null) {
+                onBound.run();
+            }
+            return;
+        }
+        MainActivity activity = (MainActivity) av;
+        Runnable bind = new Runnable() {
+            @Override
+            public void run() {
+                // Let the Camera2 receiver finish closing its session first.
+                new Handler(Looper.getMainLooper()).postDelayed(new Runnable() {
+                    @Override
+                    public void run() {
+                        activity.bindCameraIfPermitted(true, onBound);
+                    }
+                }, 250);
+            }
+        };
+        if (Looper.myLooper() == Looper.getMainLooper()) {
+            bind.run();
+        } else {
+            activity.runOnUiThread(bind);
+        }
+    }
+
+    /** Re-arm the UFlash receiver after a capture, if this device is still Bob. */
+    public static void rearmReceiverIfNeeded() {
+        if (Constants.uflashOptical && Constants.user == Constants.User.Bob) {
+            applyMediumToReceiver();
+        }
     }
 
     @Override
