@@ -698,6 +698,7 @@ public class UflashReceiver {
             lockedT = bestT;
             lockedScore = bestScore;
             Log.d(TAG, "preamble lock t=" + bestT + " score=" + bestScore);
+            OfflineLogCollector.event("UFLASH_RX", "preamble lock t=" + bestT + " score=" + bestScore);
         }
 
         final long t0 = lockedT;
@@ -723,9 +724,25 @@ public class UflashReceiver {
                 erasures++;
             }
         }
-        Log.d(TAG, "tryDecode span=" + ((lastT - firstT) / 1_000_000) + "ms lockAt="
+        String tryMsg = "tryDecode span=" + ((lastT - firstT) / 1_000_000) + "ms lockAt="
                 + ((t0 - firstT) / 1_000_000) + "ms maxBits=" + maxBits
-                + " erasures=" + erasures);
+                + " erasures=" + erasures;
+        Log.d(TAG, tryMsg);
+        OfflineLogCollector.event("UFLASH_RX", tryMsg);
+        OfflineLogCollector.metric("UFLASH", "RX_ATTEMPT",
+                "mode=" + (rawErasureMode ? "raw_erasure" : "fec78")
+                        + " slot_ms=" + String.format(Locale.US, "%.1f", bp / 1_000_000.0)
+                        + " span_ms=" + ((lastT - firstT) / 1_000_000)
+                        + " lock_at_ms=" + ((t0 - firstT) / 1_000_000)
+                        + " lock_score=" + lockedScore
+                        + " max_bits=" + maxBits
+                        + " fps=" + String.format(Locale.US, "%.1f", fpsEst)
+                        + " contrast_pct=" + String.format(Locale.US, "%.1f", contrast)
+                        + " threshold=" + String.format(Locale.US, "%.1f", thr)
+                        + " swing=" + String.format(Locale.US, "%.1f", sw)
+                        + " soft_erasures=" + erasures
+                        + " soft_erasure_pct=" + String.format(Locale.US, "%.2f",
+                                100.0 * erasures / Math.max(1, maxBits)));
 
         int convLen = new ConvCodec(puncturing).encodedLength(UflashConfig.PAYLOAD_BITS);
         int bodyLen = UflashFrame.LEN_BITS + convLen + UflashFrame.CRC_BITS;
@@ -777,8 +794,9 @@ public class UflashReceiver {
                 }
                 soft = refined;
                 softBuf = soft;
-                Log.d(TAG, "header phase refined by " + (bestDt / 1000) + "us score="
-                        + bestScore);
+                String msg = "header phase refined by " + (bestDt / 1000) + "us score=" + bestScore;
+                Log.d(TAG, msg);
+                OfflineLogCollector.event("UFLASH_RX", msg);
             }
         }
 
@@ -788,7 +806,12 @@ public class UflashReceiver {
             if (erasure != null) {
                 deliverErasureTokens(erasure, frameTs);
             } else {
-                Log.d(TAG, "raw parse fail: " + UflashLink.lastFailure);
+                String msg = "raw parse fail: " + UflashLink.lastFailure;
+                Log.d(TAG, msg);
+                OfflineLogCollector.event("UFLASH_RX", msg);
+                OfflineLogCollector.metric("UFLASH", "RX_FRAME",
+                        "success=0 frame_type=raw_erasure"
+                                + " reason=" + metricReason(UflashLink.lastFailure));
                 logHardBits(soft, maxBits);
             }
             return;
@@ -819,7 +842,9 @@ public class UflashReceiver {
                     if (altParsed != null) {
                         parsed = altParsed;
                         softBuf = altSoft;
-                        Log.d(TAG, "phase refined by " + (sign * mag * step / 1000) + "us");
+                        String msg = "phase refined by " + (sign * mag * step / 1000) + "us";
+                        Log.d(TAG, msg);
+                        OfflineLogCollector.event("UFLASH_RX", msg);
                         done = true;
                         break;
                     }
@@ -860,9 +885,11 @@ public class UflashReceiver {
                         parsed = altParsed;
                         soft = altSoft;
                         softBuf = altSoft;
-                        Log.d(TAG, "sampling fallback decoded mode=" + mode
+                        String msg = "sampling fallback decoded mode=" + mode
                                 + " thrOffset=" + offset
-                                + " dt=" + ((refinedT - alignedT) / 1000) + "us");
+                                + " dt=" + ((refinedT - alignedT) / 1000) + "us";
+                        Log.d(TAG, msg);
+                        OfflineLogCollector.event("UFLASH_RX", msg);
                         break;
                     }
                 }
@@ -882,11 +909,31 @@ public class UflashReceiver {
                 listener.onPayload(payload);
             }
             final int score = lockedScore;
+            int softErasures = 0;
+            for (int s : soft) {
+                if (s == 0) softErasures++;
+            }
+            OfflineLogCollector.metric("UFLASH", "RX_FRAME",
+                    "success=1 frame_type=fec78"
+                            + " payload_bits=" + payload.length
+                            + " lock_score=" + score
+                            + " soft_bits=" + soft.length
+                            + " soft_erasures=" + softErasures
+                            + " soft_erasure_pct=" + String.format(Locale.US, "%.2f",
+                                    100.0 * softErasures / Math.max(1, soft.length))
+                            + " fps=" + String.format(Locale.US, "%.1f", fpsEst)
+                            + " contrast_pct=" + String.format(Locale.US, "%.1f", contrast));
             resetAfterDecode(frameTs);
             log.log("RX decoded frame #" + decodedCount + " (" + payload.length
                     + " bits, lock=" + score + ")");
         } else {
-            Log.d(TAG, "parse fail: " + primaryFailure);
+            String msg = "parse fail: " + primaryFailure;
+            Log.d(TAG, msg);
+            OfflineLogCollector.event("UFLASH_RX", msg);
+            OfflineLogCollector.metric("UFLASH", "RX_FRAME",
+                    "success=0 frame_type=fec78"
+                            + " reason=" + metricReason(primaryFailure)
+                            + " soft_bits=" + soft.length);
             logHardBits(soft, maxBits);
         }
     }
@@ -904,6 +951,13 @@ public class UflashReceiver {
         });
     }
 
+    private static String metricReason(String reason) {
+        if (reason == null || reason.length() == 0) {
+            return "unknown";
+        }
+        return reason.trim().replace(' ', '_');
+    }
+
     private void logHardBits(int[] soft, int maxBits) {
         if (debugFrameLogged || maxBits < frameSlots()) {
             return;
@@ -913,7 +967,9 @@ public class UflashReceiver {
         for (int i = 0; i < Math.min(maxBits, frameSlots()); i++) {
             bits.append(soft[i] > 0 ? '1' : (soft[i] < 0 ? '0' : '?'));
         }
-        Log.d(TAG, "hardBits=" + bits);
+        String msg = "hardBits=" + bits;
+        Log.d(TAG, msg);
+        OfflineLogCollector.event("UFLASH_RX", msg);
     }
 
     /**
@@ -954,12 +1010,27 @@ public class UflashReceiver {
             }
         }
         StringBuilder hist = new StringBuilder("observed bits/token:");
+        StringBuilder histMetric = new StringBuilder();
         for (int i = 0; i < observedPerToken.length; i++) {
             if (observedPerToken[i] > 0) {
                 hist.append(" ").append(i).append(":").append(observedPerToken[i]);
+                if (histMetric.length() > 0) histMetric.append(',');
+                histMetric.append(i).append(':').append(observedPerToken[i]);
             }
         }
         log.log(hist.toString());
+        OfflineLogCollector.metric("UFLASH", "RX_FRAME",
+                "success=1 frame_type=raw_erasure"
+                        + " payload_bits=" + result.bits.length
+                        + " erased_bits=" + erasedBits
+                        + " bit_erasure_pct=" + String.format(Locale.US, "%.2f",
+                                100.0 * erasedBits / Math.max(1, result.bits.length))
+                        + " erased_tokens=" + erasedTokens
+                        + " token_count=" + tokens.length
+                        + " token_erasure_pct=" + String.format(Locale.US, "%.2f",
+                                100.0 * erasedTokens / Math.max(1, tokens.length))
+                        + " observed_bits_per_token=" + histMetric
+                        + " lock_score=" + lockedScore);
         lastDecoded = bits.toString();
 
         TokenListener listener = tokenListener;

@@ -149,6 +149,12 @@ public final class UflashImageLink {
                 + frame.length + " OOK slots (~"
                 + (frame.length * Constants.uflashBitMs / 1000) + "s, "
                 + (erasureMode ? "raw/erasure" : "FEC 7/8") + ")");
+        OfflineLogCollector.metric("UFLASH", "TX",
+                "payload_bits=" + payload.length
+                        + " frame_slots=" + frame.length
+                        + " slot_ms=" + Constants.uflashBitMs
+                        + " mode=" + (erasureMode ? "raw_erasure" : "fec78")
+                        + " label=" + label.replace(' ', '_'));
 
         UflashTransmitter.LogSink logSink = new UflashTransmitter.LogSink() {
             @Override
@@ -169,29 +175,44 @@ public final class UflashImageLink {
         }
         if (elapsed < 0L) {
             Utils.log("UFlash TX cancelled");
+            OfflineLogCollector.metric("UFLASH", "TX_RESULT",
+                    "success=0 cancelled=1 payload_bits=" + payload.length
+                            + " frame_slots=" + frame.length);
             return false;
         }
         Utils.log("UFlash TX done in " + elapsed + "ms");
+        OfflineLogCollector.metric("UFLASH", "TX_RESULT",
+                "success=1 cancelled=0 payload_bits=" + payload.length
+                        + " frame_slots=" + frame.length
+                        + " duration_ms=" + elapsed);
         return true;
     }
 
     /** Turn a CRC-verified UFlash payload back into AquaScope images. */
     private static void onDecodedPayload(int[] payload) {
-        if (Constants.opticalLinkCheck && lastSentPayload != null) {
+        if (Constants.opticalLinkCheck) {
+            // The link-check transmitter sends a deterministic PRBS, so the
+            // receiver can reconstruct the expected bits even when this device
+            // never transmitted anything. That makes BER available in the
+            // receiver's offline log as well as the sender's.
+            int[] expected = lastSentPayload != null
+                    ? lastSentPayload : UflashPrbs.bits(payload.length);
+            String expectedSource = lastSentPayload != null ? "local_tx" : "prbs";
             int errors = 0;
-            for (int i = 0; i < payload.length && i < lastSentPayload.length; i++) {
-                if (payload[i] != lastSentPayload[i]) {
+            for (int i = 0; i < payload.length && i < expected.length; i++) {
+                if (payload[i] != expected[i]) {
                     errors++;
                 }
             }
+            String ber = String.format(java.util.Locale.US, "%.3f",
+                    100.0 * errors / Math.max(1, payload.length));
             Utils.log("UFlash link check decoded " + payload.length + " bits, BER="
-                    + String.format(java.util.Locale.US, "%.3f%%",
-                    100.0 * errors / Math.max(1, payload.length)));
-            return;
-        }
-        if (Constants.opticalLinkCheck) {
-            Utils.log("UFlash link check received " + payload.length
-                    + " bits (no local expected payload on this device)");
+                    + ber + "% (expected=" + expectedSource + ")");
+            OfflineLogCollector.metric("UFLASH", "LINK_CHECK",
+                    "payload_bits=" + payload.length
+                            + " errors=" + errors
+                            + " ber_pct=" + ber
+                            + " expected=" + expectedSource);
             return;
         }
 
@@ -206,6 +227,10 @@ public final class UflashImageLink {
         Arrays.fill(valid, true);
         Utils.log("UFlash RX: " + payload.length + " bits -> " + bytes.length
                 + " bytes -> " + tokens.length + " tokens");
+        OfflineLogCollector.metric("UFLASH", "RX_PAYLOAD",
+                "frame_type=fec78 payload_bits=" + payload.length
+                        + " token_count=" + tokens.length
+                        + " erased_tokens=0 token_erasure_pct=0.00");
         MainActivity.decodeOpticalTokens(tokens, valid);
     }
 

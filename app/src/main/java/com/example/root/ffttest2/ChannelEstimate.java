@@ -155,6 +155,12 @@ public class ChannelEstimate {
                 + " normalised=" + normalised
                 + " usableBins=" + usableBins + "/" + referenceBins
                 + " quality=" + quality);
+        OfflineLogCollector.metric("ACOUSTIC", "PREAMBLE_SNR",
+                "raw_snr_db=" + String.format(java.util.Locale.US, "%.2f", bestSnr)
+                        + " normalised_snr=" + normalised
+                        + " usable_bins=" + usableBins
+                        + " reference_bins=" + referenceBins
+                        + " quality=" + quality);
 
         return new Quality(selected, bestSnr, normalised, usableBins, referenceBins, quality);
     }

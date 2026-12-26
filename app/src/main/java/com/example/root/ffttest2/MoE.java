@@ -308,6 +308,12 @@ public final class MoE {
         h.record(success, Math.min(100, Math.max(0, snr)));
         Utils.log("MoE feedback: medium=" + medium + " ack=" + success + " snr=" + snr
                 + " nackRate=" + fmt(h.nackRate()) + " consecNacks=" + h.consecutiveNacks());
+        OfflineLogCollector.metric("MOE", "FEEDBACK",
+                "medium=" + medium
+                        + " ack=" + (success ? 1 : 0)
+                        + " quality_snr=" + snr
+                        + " nack_rate=" + fmt(h.nackRate())
+                        + " consecutive_nacks=" + h.consecutiveNacks());
 
         // 8.1 Penalty window on consecutive NACKs, independent of the rolling
         // rate check above.

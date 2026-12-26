@@ -858,10 +858,10 @@ public class MainActivity extends AppCompatActivity implements SensorEventListen
     // Called when the app is created
     @Override
     protected void onCreate(Bundle savedInstanceState) {
-        Utils.logd("oncreate start");
-
         super.onCreate(savedInstanceState);
         setContentView(R.layout.activity_main);
+        OfflineLogCollector.start(this);
+        Utils.logd("oncreate start");
 
         // Debug hook: a link check replaces the image payload with a short known
         // pattern so the optical link can be exercised from adb without waiting
@@ -1126,8 +1126,9 @@ public class MainActivity extends AppCompatActivity implements SensorEventListen
 
     @Override
     protected void onDestroy() {
-        super.onDestroy();
         Utils.logd("destroy!!!");
+        OfflineLogCollector.stop();
+        super.onDestroy();
     }
 
     protected void onPause() {
@@ -1408,6 +1409,9 @@ public class MainActivity extends AppCompatActivity implements SensorEventListen
                     rawShown = Utils.decode_image_receiver(rawTokens, mImageView, true);
                     Utils.log("Optical: raw-token decode " + (rawShown ? "succeeded" : "failed")
                             + " for " + rawTokens.length + " tokens");
+                    OfflineLogCollector.metric(Constants.uflashOptical ? "UFLASH" : "OPTICAL",
+                            "IMAGE_DECODE", "stage=raw success=" + (rawShown ? 1 : 0)
+                                    + " token_count=" + rawTokens.length);
                 } catch (Throwable t) {
                     Utils.log("Optical raw decode failed: " + t);
                 }
@@ -1441,9 +1445,15 @@ public class MainActivity extends AppCompatActivity implements SensorEventListen
                                 + "decoding recovered image");
                         recoveredShown = Utils.decode_image_receiver(prediction, mImageView2, false);
                         Utils.log("Optical: recovered-token decode " + (recoveredShown ? "succeeded" : "failed"));
+                        OfflineLogCollector.metric(Constants.uflashOptical ? "UFLASH" : "OPTICAL",
+                                "IMAGE_DECODE", "stage=recovered success=" + (recoveredShown ? 1 : 0)
+                                        + " erased_tokens=" + erasures
+                                        + " changed_tokens=" + changed);
                     } else {
                         Utils.log("Optical recovery skipped: recover model unavailable (raw image "
                                 + (rawShown ? "shown" : "not shown") + ")");
+                        OfflineLogCollector.metric(Constants.uflashOptical ? "UFLASH" : "OPTICAL",
+                                "IMAGE_DECODE", "stage=recovered success=0 reason=model_unavailable");
                     }
                     Utils.log("Receiver_Latency_Str: " + Constants.Receiver_Latency_Str);
                 } catch (Throwable t) {

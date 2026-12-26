@@ -78,6 +78,42 @@ Set **ExpMode** to `end2endTest`, then:
 2. Configure the parameters in the pop-up UI.
 3. Click **Finish** after setup is complete.
 
+### Offline underwater logging
+
+The app writes a per-launch log session to the phone while it runs. This does not
+require USB or network connectivity during the experiment. Logs are stored at:
+
+```text
+/sdcard/Android/data/com.example.aquascope/files/offline_logs/
+```
+
+Each timestamped session directory contains `app_events.txt` (the app's
+`Utils.log` and `Utils.logd` messages plus optical transmitter/receiver
+diagnostics, including wall-clock and monotonic timestamps) and `logcat.txt`
+(other messages from this app process, when the device allows app-local Logcat
+access). `app_events.txt` is written regardless of the on-screen **Log**
+checkbox once the app has started; the checkbox only controls Logcat and the
+debug pane. A heartbeat line is written every 10 seconds so an underwater run
+can be checked for liveness afterward. Existing experiment data files remain in
+the app-specific files directory alongside `offline_logs`.
+
+After reconnecting a phone, copy the sessions with Android Debug Bridge:
+
+```bash
+adb pull /sdcard/Android/data/com.example.aquascope/files/offline_logs ./offline_logs
+```
+
+To pull the offline logs together with experiment data files (signals, images,
+latency files), copy the whole app files directory instead:
+
+```bash
+adb pull /sdcard/Android/data/com.example.aquascope/files ./aquascope_files
+```
+
+Start the app before submerging the phone and leave it running during the test.
+The `app_events.txt` file is the primary record; `logcat.txt` is supplementary
+because Android versions and device policies can restrict Logcat access.
+
 ---
 
 ## 📊 Reproducing Paper Results

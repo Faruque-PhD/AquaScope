@@ -125,12 +125,24 @@ public class FeedbackSignal {
                     + " tones=" + parse.detectedTones
                     + " bandwidthBins=" + bins_all.length + "/" + referenceBins
                     + " quality=" + quality);
+            OfflineLogCollector.metric("ACOUSTIC", "ACK_SNR",
+                    "ack=1 raw_snr_db=" + String.format(java.util.Locale.US, "%.2f", parse.bestSnr)
+                            + " normalised_snr=" + parse.normalisedSnr
+                            + " tones=" + parse.detectedTones
+                            + " bandwidth_bins=" + bins_all.length
+                            + " reference_bins=" + referenceBins
+                            + " quality=" + quality);
             return new AckResult(bins_all, parse.bestSnr, parse.normalisedSnr,
                     parse.detectedTones, bins_all.length, quality);
         }
         else {
             FileOperations.writetofile(MainActivity.av, new int[]{-1,-1},
                     Utils.genName(Constants.SignalType.FeedbackFreqs,m_attempt)+".txt");
+            OfflineLogCollector.metric("ACOUSTIC", "ACK_SNR",
+                    "ack=0 raw_snr_db=" + String.format(java.util.Locale.US, "%.2f", parse.bestSnr)
+                            + " normalised_snr=" + parse.normalisedSnr
+                            + " tones=" + parse.detectedTones
+                            + " bandwidth_bins=0 quality=0");
             return new AckResult(new int[]{-1, -1}, parse.bestSnr, parse.normalisedSnr,
                     parse.detectedTones, 0, 0);
         }

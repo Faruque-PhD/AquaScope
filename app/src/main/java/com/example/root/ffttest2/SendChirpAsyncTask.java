@@ -489,6 +489,19 @@ public class SendChirpAsyncTask extends AsyncTask<Object, Void, Void> {
         int diff_count_raw = countDifferentElementsAtSamePosition(Constants.gt_embeddings_for_text_exp, embeddings);
 
         int diff_count_recover = countDifferentElementsAtSamePosition(Constants.gt_embeddings_for_text_exp, prediction);
+        if (embeddings != null) {
+            double serRaw = 100.0 * diff_count_raw / Math.max(1, embeddings.length);
+            double serRecovered = 100.0 * diff_count_recover / Math.max(1, embeddings.length);
+            double maskPct = 100.0 * mask_count / Math.max(1, embeddings.length);
+            OfflineLogCollector.metric("E2E", "TOKEN_ERRORS",
+                    "token_count=" + embeddings.length
+                            + " raw_errors=" + diff_count_raw
+                            + " raw_ser_pct=" + String.format(java.util.Locale.US, "%.2f", serRaw)
+                            + " recovered_errors=" + diff_count_recover
+                            + " recovered_ser_pct=" + String.format(java.util.Locale.US, "%.2f", serRecovered)
+                            + " mask_count=" + mask_count
+                            + " mask_pct=" + String.format(java.util.Locale.US, "%.2f", maskPct));
+        }
         Constants.embedding_error_count_view.post(new Runnable() {
             @Override
             public void run() {

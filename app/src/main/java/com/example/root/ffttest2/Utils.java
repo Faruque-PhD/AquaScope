@@ -996,6 +996,7 @@ public class Utils {
     }
 
     public static void log(String s) {
+        OfflineLogCollector.event("INFO", s);
         if (Constants.allowLog) {
             Log.i(Constants.LOG, s);
             // av is not assigned until onCreate's UI binding has run, and log()
@@ -1021,6 +1022,7 @@ public class Utils {
 
     // log debug
     public static void logd(String s) {
+        OfflineLogCollector.event("DEBUG", s);
         if (Constants.allowLog) {
             Log.d(Constants.LOG, s);
 //            (MainActivity.av).runOnUiThread(new Runnable() {

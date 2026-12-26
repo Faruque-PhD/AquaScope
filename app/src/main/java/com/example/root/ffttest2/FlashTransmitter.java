@@ -74,7 +74,7 @@ public class FlashTransmitter {
      */
     public static boolean transmitEmbedding(Context context, Bitmap bitmap) {
         if (bitmap == null) {
-            Log.e(TAG, "Bitmap is null, abort transmission");
+            { String m="Bitmap is null, abort transmission"; Log.e(TAG,m); OfflineLogCollector.event("FLASH_TX_ERROR",m); }
             return false;
         }
         long[] tokens = Utils.encode_image(bitmap);
@@ -102,20 +102,23 @@ public class FlashTransmitter {
      */
     public static boolean transmitLinkCheck(Context context) {
         if (context == null) {
-            Log.e(TAG, "Context is null, abort link check");
+            { String m="Context is null, abort link check"; Log.e(TAG,m); OfflineLogCollector.event("FLASH_TX_ERROR",m); }
             return false;
         }
         try {
             byte[] pattern = LINK_CHECK_PATTERN;
             int[] bits = encode4b5b(pattern);
-            Log.i(TAG, "Link check: " + pattern.length + " bytes -> " + bits.length
+            String m = "Link check: " + pattern.length + " bytes -> " + bits.length
                     + " line bits ("
                     + (PREAMBLE_SYMBOLS + bits.length + POSTAMBLE_SYMBOLS)
                     * Constants.opticalSymbolDurationMs / 1000f
-                    + "s burst at " + Constants.opticalSymbolDurationMs + "ms symbols)");
+                    + "s burst at " + Constants.opticalSymbolDurationMs + "ms symbols)";
+            Log.i(TAG, m);
+            OfflineLogCollector.event("FLASH_TX", m);
             return sendBitsViaFlash(context, bits);
         } catch (Exception e) {
             Log.e(TAG, "Exception during link check", e);
+            OfflineLogCollector.event("FLASH_TX_ERROR", "Exception during link check: " + e);
             return false;
         }
     }
@@ -141,40 +144,45 @@ public class FlashTransmitter {
      */
     public static boolean transmitTokens(Context context, long[] tokens) {
         if (context == null) {
-            Log.e(TAG, "Context is null, abort transmission");
+            { String m="Context is null, abort transmission"; Log.e(TAG,m); OfflineLogCollector.event("FLASH_TX_ERROR",m); }
             return false;
         }
         if (tokens == null || tokens.length == 0) {
-            Log.e(TAG, "No tokens to transmit");
+            { String m="No tokens to transmit"; Log.e(TAG,m); OfflineLogCollector.event("FLASH_TX_ERROR",m); }
             return false;
         }
         try {
             // 1. Tokens -> 12-bit bytes, the same step the acoustic path uses.
             byte[] embedding = Utils.Embedding2Bytes(tokens);
             if (embedding == null || embedding.length == 0) {
-                Log.e(TAG, "Failed to obtain embedding bytes");
+                { String m="Failed to obtain embedding bytes"; Log.e(TAG,m); OfflineLogCollector.event("FLASH_TX_ERROR",m); }
                 return false;
             }
             // 2. Apply 4B5B line coding to get a run-length-friendly bit stream.
             int[] bits = encode4b5b(embedding);
-            Log.i(TAG, "Transmitting " + tokens.length + " tokens -> " + embedding.length
+            String m = "Transmitting " + tokens.length + " tokens -> " + embedding.length
                     + " bytes -> " + bits.length + " line bits ("
                     + (PREAMBLE_SYMBOLS + bits.length + POSTAMBLE_SYMBOLS)
                     * Constants.opticalSymbolDurationMs / 1000f
-                    + "s burst at " + Constants.opticalSymbolDurationMs + "ms symbols)");
+                    + "s burst at " + Constants.opticalSymbolDurationMs + "ms symbols)";
+            Log.i(TAG, m);
+            OfflineLogCollector.event("FLASH_TX", m);
             // 3. Send preamble followed by the data bits via the torch (OOK).
             long burstStart = System.currentTimeMillis();
             boolean ok = sendBitsViaFlash(context, bits);
             if (ok) {
                 long elapsed = System.currentTimeMillis() - burstStart;
                 int symbols = PREAMBLE_SYMBOLS + bits.length + POSTAMBLE_SYMBOLS;
-                Log.i(TAG, "Optical transmission completed: " + symbols + " symbols in " + elapsed
+                String doneMsg = "Optical transmission completed: " + symbols + " symbols in " + elapsed
                         + "ms -> " + String.format("%.1f", elapsed / (double) symbols)
-                        + "ms per symbol (nominal " + Constants.opticalSymbolDurationMs + "ms)");
+                        + "ms per symbol (nominal " + Constants.opticalSymbolDurationMs + "ms)";
+                Log.i(TAG, doneMsg);
+                OfflineLogCollector.event("FLASH_TX", doneMsg);
             }
             return ok;
         } catch (Exception e) {
             Log.e(TAG, "Exception during flash transmission", e);
+            OfflineLogCollector.event("FLASH_TX_ERROR", "Exception during flash transmission: " + e);
             return false;
         }
     }
@@ -265,7 +273,9 @@ public class FlashTransmitter {
             try {
                 camMgr.setTorchMode(flashCamId, on);
                 if (lastBusy) {
-                    Log.i(TAG, "torch became available after waiting for the camera, continuing burst");
+                    String m = "torch became available after waiting for the camera, continuing burst";
+                    Log.i(TAG, m);
+                    OfflineLogCollector.event("FLASH_TX", m);
                 }
                 return true;
             } catch (CameraAccessException e) {
@@ -277,7 +287,9 @@ public class FlashTransmitter {
                         || reason.contains("CAMERA_IN_USE")
                         || reason.contains("existing camera user");
                 if (!busy) {
-                    Log.e(TAG, "setTorchMode(" + on + ") failed permanently: " + e);
+                    String m = "setTorchMode(" + on + ") failed permanently: " + e;
+                    Log.e(TAG, m);
+                    OfflineLogCollector.event("FLASH_TX_ERROR", m);
                     return false;
                 }
                 lastBusy = true;
@@ -294,20 +306,26 @@ public class FlashTransmitter {
             }
         } while (System.currentTimeMillis() < deadline);
 
-        Log.e(TAG, "torch still unavailable after " + TORCH_RELEASE_TIMEOUT_MS
-                + "ms (camera held by another client); giving up");
+        String m = "torch still unavailable after " + TORCH_RELEASE_TIMEOUT_MS
+                + "ms (camera held by another client); giving up";
+        Log.e(TAG, m);
+        OfflineLogCollector.event("FLASH_TX_ERROR", m);
         return false;
     }
 
     private static boolean sendBitsViaFlash(Context ctx, int[] bits) {
         CameraManager camMgr = (CameraManager) ctx.getSystemService(Context.CAMERA_SERVICE);
         if (camMgr == null) {
-            Log.e(TAG, "CameraManager not available");
+            String m = "CameraManager not available";
+            Log.e(TAG, m);
+            OfflineLogCollector.event("FLASH_TX_ERROR", m);
             return false;
         }
         String flashCamId = findFlashCameraId(camMgr);
         if (flashCamId == null) {
-            Log.e(TAG, "No flash-capable camera found");
+            String m = "No flash-capable camera found";
+            Log.e(TAG, m);
+            OfflineLogCollector.event("FLASH_TX_ERROR", m);
             return false;
         }
         try {
@@ -331,9 +349,11 @@ public class FlashTransmitter {
             return true;
         } catch (CameraAccessException e) {
             Log.e(TAG, "Torch mode error", e);
+            OfflineLogCollector.event("FLASH_TX_ERROR", "Torch mode error: " + e);
             return false;
         } catch (InterruptedException e) {
             Log.e(TAG, "Interrupted during flash transmission", e);
+            OfflineLogCollector.event("FLASH_TX_ERROR", "Interrupted during flash transmission: " + e);
             Thread.currentThread().interrupt();
             return false;
         } finally {
@@ -343,7 +363,9 @@ public class FlashTransmitter {
                 // RuntimeException included on purpose: leaving the torch stuck
                 // on is worse than failing to turn it off cleanly, and it must
                 // not propagate out of finally.
-                Log.e(TAG, "Failed to turn off torch: " + e);
+                String m = "Failed to turn off torch: " + e;
+                Log.e(TAG, m);
+                OfflineLogCollector.event("FLASH_TX_ERROR", m);
             }
         }
     }
@@ -359,6 +381,7 @@ public class FlashTransmitter {
             }
         } catch (CameraAccessException e) {
             Log.e(TAG, "Unable to enumerate cameras", e);
+            OfflineLogCollector.event("FLASH_TX_ERROR", "Unable to enumerate cameras: " + e);
         }
         return null;
     }
